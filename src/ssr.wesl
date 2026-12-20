@@ -424,10 +424,12 @@ fn fragment(in: FullscreenVertexOutput) -> ApproximateTraceOutput {
             textureSampleLevel(color_texture, color_sampler, traced.hit_uv, 0.0).rgb, 1.0);
         }
         let distance = bitcast<f32>(traced.ray.y);
-        output.distance = vec4(distance, 1.0, distance * distance, 1.0 / max(distance, 0.01));
-        // TEMP-SSR-PROF `geomdist`: the log of the distance instead.
-        @if(SSR_PROF_GEOMDIST) { output.distance.w = log(max(distance, 0.01)); }
+        output.distance = vec4(distance, 1.0, distance * distance, 0.0);
     }
+    // Whether this texel's surface was traced at all, hit or miss, so that the
+    // blur can leave out surfaces that SSR doesn't reflect in; see
+    // `approximate_ssr`.
+    output.distance.w = select(0.0, 1.0, traced.ray.w != 0u);
     return output;
 }
 
@@ -902,6 +904,7 @@ fn approximate_ssr(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec
     var reflection = vec4(0.0);
     var tail_count = 3;
     var tap_total = 0.0;
+    var traced = 0.0;
     // TEMP-SSR-PROF `tails1`: the core alone, reweighted.
     @if(SSR_PROF_TAILS1) { tail_count = 0; reflection = textureSampleGrad(ssr_reflection_pyramid, color_sampler, uv, narrow * 1.0, wide * 1.0); }
     // TEMP-SSR-PROF `tails2`: core and one wide tail.
@@ -943,11 +946,21 @@ fn approximate_ssr(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec
             }
             reflection += tap_weight * textureSampleGrad(
                 ssr_reflection_pyramid, color_sampler, tap_uv, 0.5 * n, 0.5 * w);
+            traced += tap_weight * textureSampleGrad(
+                ssr_distance_pyramid, color_sampler, tap_uv, 0.5 * n, 0.5 * w).w;
         }
         }
     }
 
     @if(SSR_PROF_BILATERAL) { reflection /= max(tap_total, 1e-4); }
+    // The blur reaches surfaces that SSR doesn't trace, such as a rough tyre
+    // standing on a glossy floor. Those have no reflection to give, rather
+    // than one that missed, so this averages over the surfaces traced only,
+    // by dividing by the fraction of the blur they cover. That fraction is
+    // blurred like the reflection, so the result stays continuous.
+    @if(!SSR_PROF_UNNORM) {
+        reflection /= max(traced, 1e-3);
+    }
     // The pyramid stores the color of hits weighted by the fraction of rays
     // that hit, which is how much they count here: the environment map fills
     // in the rest.
@@ -995,14 +1008,6 @@ fn sample_pyramid_level(pyramid: texture_2d<f32>, uv: vec2<f32>, level: f32) -> 
 @if(SSR_RESOLVE)
 fn ssr_weighted_distance(sample: vec4<f32>, everywhere: vec4<f32>) -> f32 {
     // TEMP-SSR-PROF `meandist`: the plain mean distance of the hits.
-    // TEMP-SSR-PROF `geomdist`: the geometric mean distance of the hits.
-    @if(SSR_PROF_GEOMDIST) {
-        if (true) { return exp((sample.w + 1e-4 * everywhere.w) / max(sample.y + 1e-4 * everywhere.y, 1e-6)); }
-    }
-    // TEMP-SSR-PROF `harmdist`: the harmonic mean distance of the hits.
-    @if(SSR_PROF_HARMDIST) {
-        if (true) { return (sample.y + 1e-4 * everywhere.y) / max(sample.w + 1e-4 * everywhere.w, 1e-6); }
-    }
     @if(SSR_PROF_MEANDIST) {
         if (true) { return (sample.x + 1e-4 * everywhere.x) / max(sample.y + 1e-4 * everywhere.y, 1e-6); }
     }
