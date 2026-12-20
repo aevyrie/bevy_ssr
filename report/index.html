@@ -112,7 +112,7 @@ footer a{color:#fff}
 </head>
 <body>
 
-<div class="wip" role="note"><div class="wrap"><b>Work in progress.</b> The patch, its measurements and this page are still changing.</div></div>
+<div class="wip" role="note"><div class="wrap"><b>Work in progress.</b> The plugin, its measurements and this page are still changing.</div></div>
 
 <header class="band hero"><div class="wrap">
   <div class="top">
@@ -131,7 +131,7 @@ footer a{color:#fff}
   <p class="cap" style="color:#a3a3aa">Drag to compare. Both untonemapped, same camera and exposure. The floor's brightness differs mostly because Cycles' ceiling panels are real area lights and its light bounces; Bevy lights the room from an environment map.</p>
 </div></header>
 
-<nav><div class="scroll"><a href="#compare">Compare</a><a href="#changes">What changed</a><a href="#cost">Cost</a><a href="#open">Open issues</a><a href="#patch">Patch</a></div></nav>
+<nav><div class="scroll"><a href="#compare">Compare</a><a href="#changes">What changed</a><a href="#cost">Cost</a><a href="#open">Open issues</a><a href="#plugin">Plugin</a></div></nav>
 
 <section class="band" id="compare"><div class="wrap">
   <h2>Against a path-traced reference</h2>
@@ -179,18 +179,19 @@ footer a{color:#fff}
   <div class="limits">
     <div><h3>Contact reflections</h3><p>Where a tyre meets the floor, Cycles' reflection goes sharp; ours stays soft, with a faint light seam. The blur averages reflections of neighbouring pixels, some of which belong to the tyre itself. A prototype that instead reads the blurred scene around each pixel's own hit point is being tested.</p></div>
     <div><h3>Thickness</h3><p>With a single depth layer, rays that pass behind an object can't tell a solid car from a thin floating capsule. 0.25&nbsp;m stays the default; the car scene needs 1&nbsp;m to stop rays slipping under its body.</p></div>
-    <div><h3>Clean-up</h3><p>The patch still carries temporary test switches, a timing harness and the test scenes, to be removed before it goes upstream.</p></div>
+    <div><h3>Clean-up</h3><p>The plugin still carries temporary test switches, and its example the timing harness and test scenes behind these results.</p></div>
   </div>
 </div></section>
 
-<section class="band" id="patch"><div class="wrap">
-  <h2>Patch</h2>
-  <p>This isn't a plugin: it changes Bevy itself. The patch is in this repository as <a href="https://github.com/aevyrie/bevy_ssr/blob/main/patch/ssr.diff"><code>patch/ssr.diff</code></a>, against Bevy <code>main</code> at <code>d27c313cf</code>. It changes only <code>bevy_pbr</code>; Bevy's own <code>ssr</code> example runs with it. The test scenes and timing harness behind these results aren't included yet.</p>
-  <div class="code"><pre><code>git clone https://github.com/bevyengine/bevy
-cd bevy
-git checkout d27c313cf
-git apply ../bevy_ssr/patch/ssr.diff
-cargo run --release --example ssr</code></pre></div>
+<section class="band" id="plugin"><div class="wrap">
+  <h2>Plugin</h2>
+  <p>A standalone plugin that runs on unmodified Bevy <code>main</code>, pinned at <code>d27c313cf</code>, in place of Bevy's built-in SSR. Add <code>ScreenSpaceReflectionsPlugin</code>, use deferred rendering, and put <code>bevy_ssr::ScreenSpaceReflections</code> on the camera instead of Bevy's own.</p>
+  <div class="code"><pre><code>[dependencies]
+bevy_ssr = { git = "https://github.com/aevyrie/bevy_ssr" }</code></pre></div>
+  <div class="code"><pre><code>App::new()
+    .insert_resource(DefaultOpaqueRendererMethod::deferred())
+    .add_plugins((DefaultPlugins, bevy_ssr::ScreenSpaceReflectionsPlugin))</code></pre></div>
+  <p>Bevy's lighting pass doesn't know about the plugin, so it adds the environment map's reflection everywhere; the plugin's pass replaces it where rays hit. Where they miss, the result is exactly what SSR off gives, SSAO included. Bevy's built-in SSR leaves out the SSAO there, which brightens reflections in occluded areas.</p>
 </div></section>
 
 <footer class="band"><div class="wrap">Bevy screen-space reflections, work in progress. <a href="https://github.com/aevyrie/bevy_ssr">Source</a>.</div></footer>
