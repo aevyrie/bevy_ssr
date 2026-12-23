@@ -168,14 +168,14 @@ footer a{color:#fff}
 
 <section class="band" id="cost"><div class="wrap">
   <h2>Cost</h2>
-  <p>Total GPU time of the reflection passes, 10th percentile of frame timings, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2, twice each; repeats agreed within 0.04&nbsp;ms. Apple GPUs overlap passes, so only totals are meaningful.</p>
+  <p>Total GPU time of the reflection passes, median over frames, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2, twice each. Repeats agreed within 0.05&nbsp;ms, except where a range is given. Apple GPUs overlap passes, so only totals are meaningful.</p>
   <div class="tw"><table>
     <tr><th>Scene</th><th>Trace resolution</th><th>Approximate</th><th>Stochastic</th></tr>
-    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.80 ms</td><td class="n">2.93 ms</td></tr>
-    <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.09 ms</td><td class="n">10.91 ms</td></tr>
-    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.30 ms</td><td class="n">5.26 ms</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.9 ms</td><td class="n">3.0&ndash;5.4 ms</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.2 ms</td><td class="n">11.0 ms</td></tr>
+    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.4 ms</td><td class="n">5.3 ms</td></tr>
   </table></div>
-  <p class="cap">Approximate mode got slower: an earlier build took 3.13&nbsp;ms at half resolution and 6.66&nbsp;ms at full in the helmet scene. The blur has since become more accurate, and needs more samples. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
+  <p class="cap">An earlier version of this page gave 3.13&nbsp;ms for approximate mode at half resolution. That was a 10th percentile, from an early build, and isn't comparable. The last build published before this one, timed again, has a median of 7.5&nbsp;ms or more in the helmet scene, and is slower than the current one in most back-to-back runs. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
 </div></section>
 
 <section class="band alt" id="open"><div class="wrap">
