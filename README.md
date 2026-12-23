@@ -8,7 +8,8 @@ runs on unmodified Bevy `main` and replaces Bevy's built-in SSR:
 - a Hi-Z depth pyramid for the ray march, which finds thin and distant hits at the same cost;
 - tracing at full, half or quarter resolution (half by default);
 - an approximate mode, the default, that blurs one mirror ray per pixel by the surface's roughness instead of tracing
-  noisy random rays;
+  noisy random rays, and reads the last antialiased frame when temporal antialiasing is on;
+- reflections of everything opaque, including what the forward pass draws;
 - clear coat reflections, which Bevy's SSR loses;
 - the environment map's reflection where rays miss is occluded by SSAO, as it is with SSR off.
 
@@ -46,7 +47,7 @@ ln -s ../bevy/assets assets
 cargo run --release --example ssr
 ```
 
-It still carries temporary test switches and the timing harness behind the report. It queues its GPU work with
+It still carries the test scenes and timing harness behind the report. It queues its GPU work with
 `gpuq`, a local tool, so it builds only next to a `gpuq` checkout for now.
 
 ## License

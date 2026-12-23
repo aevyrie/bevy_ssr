@@ -22,6 +22,34 @@ import bevy_pbr::render::view_transformations::{
     position_world_to_ndc,
 };
 
+/// Whether the view's projection is orthographic rather than perspective.
+fn is_orthographic() -> bool {
+    return view.clip_from_view[3].w == 1.0;
+}
+
+/// Converts NDC depth to one that grows evenly with the distance from the
+/// camera, which the march compares and measures thickness in.
+///
+/// For perspective, that's the distance over that of the near plane. NDC depth
+/// is already even in an orthographic view, so there it only turns around, in
+/// units of the depth of the view. It starts at 1 rather than 0 because its
+/// rounding error is the same at any distance, which the march's relative bias
+/// has to cover next to the near plane too.
+fn ndc_to_march_depth(ndc_depth: f32) -> f32 {
+    if (is_orthographic()) {
+        return 2.0 - ndc_depth;
+    }
+    return 1.0 / ndc_depth;
+}
+
+/// How much `ndc_to_march_depth` grows per world unit away from the camera.
+fn march_depth_per_unit() -> f32 {
+    if (is_orthographic()) {
+        return view.clip_from_view[2][2];
+    }
+    return 1.0 / perspective_camera_near();
+}
+
 // The depth texture can be larger than the main pass viewport.
 fn ndc_to_depth_uv(ndc: vec2<f32>) -> vec2<f32> {
     let pixel = ndc_to_uv(ndc) * view.main_pass_viewport.zw + view.main_pass_viewport.xy;
@@ -134,7 +162,6 @@ fn hybrid_root_finder_find_root(
     let step_size = (max_t - min_t) / f32((*root_finder).linear_steps);
 
     var intersected = false;
-    (*distance_fn).coarse = true;
 
     //
     // Ray march using linear steps
@@ -193,7 +220,6 @@ fn hybrid_root_finder_find_root(
 
     *miss_t = min_t;
     *hit_t = min_t;
-    (*distance_fn).coarse = false;
 
     //
     // Refine the hit using bisection
@@ -270,27 +296,15 @@ struct DepthRaymarchDistanceFn {
     depth_thickness: f32,
 
     use_sloppy_march: bool,
-    // TEMP-SSR-PROF: sample the half-resolution nearest depth instead.
-    coarse: bool,
 }
-
-// TEMP-SSR-PROF: per-pixel cost counters for the `heatmap` view.
-@if(SSR_PROF_HEATMAP)
-var<private> ssr_debug_depth_checks: u32;
-@if(SSR_PROF_HEATMAP)
-var<private> ssr_debug_pyramid_steps: u32;
-@if(SSR_PROF_HEATMAP)
-var<private> ssr_debug_candidates: u32;
 
 fn depth_raymarch_distance_fn_evaluate(
     distance_fn: ptr<function, DepthRaymarchDistanceFn>,
     ray_point_cs: vec3<f32>,
 ) -> DistanceWithPenetration {
-    @if(SSR_PROF_HEATMAP)
-    ssr_debug_depth_checks += 1u;
     let interp_uv = ndc_to_depth_uv(ray_point_cs.xy);
 
-    let ray_depth = 1.0 / ray_point_cs.z;
+    let ray_depth = ndc_to_march_depth(ray_point_cs.z);
 
     // We're using both point-sampled and bilinear-filtered values from the depth buffer.
     //
@@ -314,35 +328,8 @@ fn depth_raymarch_distance_fn_evaluate(
     // * The false occlusions due to duplo land are rejected because the ray stays above the smooth surface.
     // * The shrink-wrap surface is no longer continuous, so it's possible for rays to miss it.
 
-    // TEMP-SSR-PROF: `gather` reads the 2x2 footprint once and derives both
-    // the bilinear and the nearest depth from it; `coarse_pyramid` reads the
-    // half-resolution nearest depth during the linear steps.
-    var linear_depth: f32;
-    var unfiltered_depth: f32;
-    @if(SSR_PROF_GATHER && USE_DEPTH_SAMPLERS) {
-        let size = (*distance_fn).depth_tex_size;
-        let uv = clamp_depth_uv(interp_uv, size);
-        // x: (0, 1), y: (1, 1), z: (1, 0), w: (0, 0).
-        let g = textureGather(depth_prepass_texture, depth_nearest_sampler, uv);
-        let f = fract(uv * size - 0.5);
-        let bilinear = mix(mix(g.w, g.z, f.x), mix(g.x, g.y, f.x), f.y);
-        let nearest = select(select(g.w, g.z, f.x >= 0.5), select(g.x, g.y, f.x >= 0.5), f.y >= 0.5);
-        linear_depth = 1.0 / bilinear;
-        unfiltered_depth = 1.0 / nearest;
-    }
-    @if(!(SSR_PROF_GATHER && USE_DEPTH_SAMPLERS)) {
-        linear_depth = 1.0 / depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size);
-        unfiltered_depth = 1.0 / depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size);
-    }
-    @if(SSR_PROF_COARSE_PYRAMID && DEPTH_PYRAMID_RAYMARCH) {
-        if ((*distance_fn).coarse) {
-            let texel = vec2<i32>(interp_uv * (*distance_fn).depth_tex_size) >> vec2(1u);
-            let dims = vec2<i32>(textureDimensions(depth_pyramid, 1));
-            let d = 1.0 / textureLoad(depth_pyramid, clamp(texel, vec2(0), dims - 1), 1).r;
-            linear_depth = d;
-            unfiltered_depth = d;
-        }
-    }
+    let linear_depth = ndc_to_march_depth(depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size));
+    let unfiltered_depth = ndc_to_march_depth(depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size));
 
     var max_depth: f32;
     var min_depth: f32;
@@ -557,7 +544,7 @@ fn depth_ray_march_to_ws_dir(raymarch: ptr<function, DepthRayMarch>, dir: vec3<f
 
 /// Perform the ray march.
 fn depth_ray_march_march(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarchResult {
-    @if(DEPTH_PYRAMID_RAYMARCH && !SSR_PROF_COARSE_PYRAMID) {
+    @if(DEPTH_PYRAMID_RAYMARCH) {
         if ((*raymarch).depth_pyramid_max_steps > 0u) {
             return depth_ray_march_march_with_skip(raymarch);
         }
@@ -590,7 +577,7 @@ fn depth_ray_march_march_linear_impl(
         min(i32((*raymarch).linear_steps), i32(floor(length(ray_len_px) / f32(min_px_per_step))))
     );
 
-    let linear_z_to_scaled_linear_z = 1.0 / perspective_camera_near();
+    let linear_z_to_scaled_linear_z = march_depth_per_unit();
     let depth_thickness = (*raymarch).depth_thickness_linear_z * linear_z_to_scaled_linear_z;
 
     var distance_fn: DepthRaymarchDistanceFn;
@@ -728,8 +715,6 @@ fn hiz_trace(
     var level = min(hiz_finest_level(ray_len_px * *t, min_level), max_level);
     while (*steps_left > 0u && *t < 1.0) {
         *steps_left -= 1u;
-        @if(SSR_PROF_HEATMAP)
-        ssr_debug_pyramid_steps += 1u;
 
         let p_px = start_px + delta_px * *t;
         let enter_z = start_z + delta_z * *t;
@@ -738,27 +723,6 @@ fn hiz_trace(
         let level_dims = vec2<i32>(textureDimensions(depth_pyramid, level));
         let cell = hiz_cell(p_px, dir_sign, cell_size, level_dims);
         let cell_depth = textureLoad(depth_pyramid, cell, i32(level)).r;
-
-        // TEMP-SSR-PROF `hiz_pair`: read the parent cell in the same round
-        // trip, and skip it whole if possible.
-        @if(SSR_PROF_HIZ_PAIR) {
-            let parent = min(level + 1u, max_level);
-            let parent_size = f32(1u << parent);
-            let parent_dims = vec2<i32>(textureDimensions(depth_pyramid, parent));
-            let parent_cell = hiz_cell(p_px, dir_sign, parent_size, parent_dims);
-            let parent_depth = textureLoad(depth_pyramid, parent_cell, i32(parent)).r;
-            let parent_exit_t = clamp(
-                hiz_cell_exit_t(start_px, delta_px, parent_cell, parent_size, parent_dims, screen_px),
-                *t,
-                1.0,
-            );
-            let parent_exit_z = start_z + delta_z * parent_exit_t;
-            if (parent != level && min(enter_z, parent_exit_z) >= parent_depth) {
-                *t = parent_exit_t + min_step_t;
-                level = min(parent + 1u, max_level);
-                continue;
-            }
-        }
 
         let exit_t = clamp(
             hiz_cell_exit_t(start_px, delta_px, cell, cell_size, level_dims, screen_px),
@@ -771,9 +735,6 @@ fn hiz_trace(
             // The ray stays in front of everything in this cell. Skip it, and
             // take bigger steps from now on.
             *t = exit_t + min_step_t;
-            @if(SSR_PROF_HIZ_CLIMB2)
-            level = min(level + 2u, max_level);
-            @if(!SSR_PROF_HIZ_CLIMB2 && !SSR_PROF_HIZ_PAIR)
             level = min(level + 1u, max_level);
             continue;
         }
@@ -834,8 +795,6 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
     let delta_z = ray_end_cs.z - ray_start_cs.z;
 
     for (var candidate = 0u; candidate <= HIZ_MAX_CANDIDATES; candidate += 1u) {
-        @if(SSR_PROF_HEATMAP)
-        ssr_debug_candidates += 1u;
         let found = hiz_trace(start_px, delta_px, ray_start_cs.z, delta_z, HIZ_MIN_LEVEL, &t, &steps_left);
         if (!found && t >= 1.0) {
             // The rest of the ray stays in front of the depth buffer.

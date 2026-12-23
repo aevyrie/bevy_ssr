@@ -113,7 +113,7 @@ impl Default for AppSettings {
             mode: default(),
             displayed_model: default(),
             displayed_base: default(),
-            min_perceptual_roughness: 0.0..0.01,
+            min_perceptual_roughness: 0.0..0.0,
             max_perceptual_roughness: 0.99..1.0,
             edge_fadeout: 0.0..0.0,
         }
@@ -290,6 +290,65 @@ fn main() {
 // The lens flare evaluation's car showroom, `SSR_MODEL=car`.
 #[path = "ssr_studio.rs"]
 mod studio;
+
+/// TEMP-SSR-COLUMNS: `SSR_MODEL=columns`, one emissive column on a plane, to
+/// compare with Cycles (`columns.py`). At run time: `SSR_COL_ROUGHNESS` and
+/// `SSR_COL_REFLECTANCE` of the plane, `SSR_COL_COLOR=r,g,b` of the column.
+fn columns_mode() -> bool {
+    std::env::var("SSR_MODEL").as_deref() == Ok("columns")
+}
+
+fn env_f32(key: &str, default: f32) -> f32 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn spawn_columns(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let color: Vec<f32> = std::env::var("SSR_COL_COLOR")
+        .unwrap_or("1.0,0.05,0.02".into())
+        .split(',')
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    assert_eq!(color.len(), 3, "`SSR_COL_COLOR` takes a color as `r,g,b`");
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(20.0, 20.0))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            perceptual_roughness: env_f32("SSR_COL_ROUGHNESS", 0.3),
+            reflectance: env_f32("SSR_COL_REFLECTANCE", 0.5),
+            ..default()
+        })),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.5, 2.0, 0.5))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(color[0], color[1], color[2]),
+            perceptual_roughness: 1.0,
+            reflectance: 0.0,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 1.0, 0.0),
+    ));
+    // A wheel: a cylinder on its side beside the column, its round face
+    // turned toward the camera at an angle, in the column's material.
+    commands.spawn((
+        Mesh3d(meshes.add(Cylinder::new(0.35, 0.3).mesh().resolution(64))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(color[0], color[1], color[2]),
+            perceptual_roughness: 1.0,
+            reflectance: 0.0,
+            ..default()
+        })),
+        Transform::from_xyz(1.4, 0.35, 0.0).with_rotation(
+            Quat::from_rotation_y(35f32.to_radians()) * Quat::from_rotation_x(90f32.to_radians()),
+        ),
+    ));
+}
 
 fn car_mode() -> bool {
     std::env::var("SSR_MODEL").as_deref() == Ok("car")
@@ -533,9 +592,13 @@ mod scratch_harness {
                         Ok("steep") => Some((vec3(-1.0, 5.0, 2.5), Vec3::ZERO)),
                         Ok("wide") => Some((vec3(-3.0, 1.5, 10.0), vec3(0.0, 0.5, 0.0))),
                         Ok("mixed") => Some((vec3(2.2, 1.3, 3.0), vec3(0.0, 0.35, 0.0))),
+                        // `ex,ey,ez,lx,ly,lz`: from the eye, looking at.
+                        Ok(v) => {
+                            let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                            (n.len() == 6).then(|| (vec3(n[0], n[1], n[2]), vec3(n[3], n[4], n[5])))
+                        }
                         _ => None,
                     };
-                    let heatmap = std::env::var("SSR_PROF").is_ok_and(|p| p.contains("heatmap"));
                     let no_taa = std::env::var("SSR_NO_TAA").is_ok();
                     for (entity, mut transform) in &mut camera_3d {
                         if no_taa {
@@ -551,18 +614,6 @@ mod scratch_harness {
                         }
                         if let Some((from, to)) = view {
                             *transform = Transform::from_translation(from).looking_at(to, Vec3::Y);
-                        }
-                        if heatmap {
-                            // Keep the counters' values intact.
-                            commands
-                                .entity(entity)
-                                .remove::<(bevy::anti_alias::taa::TemporalAntiAliasing, bevy::light::Skybox)>()
-                                .insert(bevy::core_pipeline::tonemapping::Tonemapping::None);
-                        }
-                    }
-                    if heatmap {
-                        for mut camera in &mut cameras {
-                            camera.clear_color = ClearColorConfig::Custom(Color::BLACK);
                         }
                     }
                     for mut ssr in &mut ssr {
@@ -745,6 +796,50 @@ fn setup(
     app_settings: Res<AppSettings>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    if columns_mode() {
+        spawn_columns(&mut commands, &mut meshes, &mut standard_materials);
+        spawn_camera(&mut commands, &asset_server, &app_settings);
+        commands.insert_resource(GlobalAmbientLight { brightness: 0.0, ..default() });
+        commands.queue(|world: &mut World| {
+            let mut q = world.query_filtered::<Entity, With<Camera3d>>();
+            let e = q.single(world).unwrap();
+            let mut camera = world.entity_mut(e);
+            camera
+                .remove::<(Skybox, EnvironmentMapLight, ScreenSpaceAmbientOcclusion)>()
+                .insert((
+                    // Exposure 1: an emissive value is the pixel's value.
+                    bevy::camera::Exposure { ev100: (1.0f32 / 1.2).log2() },
+                    Transform::from_xyz(0.0, 1.25, 6.0)
+                        .looking_at(vec3(0.0, 0.0, 0.0), Vec3::Y),
+                    Projection::Perspective(PerspectiveProjection {
+                        fov: 45f32.to_radians(),
+                        ..default()
+                    }),
+                ));
+            // `SSR_COL_ENV=r,g,b`: a uniform environment of that radiance,
+            // and a background of it.
+            let env: Vec<f32> = std::env::var("SSR_COL_ENV")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            let background = if env.len() == 3 {
+                LinearRgba::rgb(env[0], env[1], env[2])
+            } else {
+                LinearRgba::BLACK
+            };
+            camera.get_mut::<Camera>().unwrap().clear_color =
+                ClearColorConfig::Custom(background.into());
+            if env.len() == 3 {
+                let light = world.resource_scope(|_, mut images: Mut<Assets<Image>>| {
+                    EnvironmentMapLight::solid_color(&mut images, background)
+                });
+                world.entity_mut(e).insert(light);
+            }
+        });
+        spawn_buttons(&mut commands, &app_settings);
+        return;
+    }
     if car_mode() {
         studio::spawn(&mut commands, &asset_server, &mut meshes, &mut standard_materials);
         spawn_camera(&mut commands, &asset_server, &app_settings);
@@ -794,6 +889,14 @@ fn spawn_cube(
             MeshMaterial3d(standard_materials.add(StandardMaterial {
                 base_color: Color::from(WHITE),
                 base_color_texture: Some(asset_server.load("branding/icon.png")),
+                // Turned to match the Cycles reference, whose face shows the
+                // tip of a wing touching the floor.
+                uv_transform: bevy::math::Affine2::from_translation(bevy::math::Vec2::splat(0.5))
+                    * bevy::math::Affine2::from_angle(
+                        std::env::var("SSR_CUBE_TURN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-1.0)
+                            * std::f32::consts::FRAC_PI_2,
+                    )
+                    * bevy::math::Affine2::from_translation(bevy::math::Vec2::splat(-0.5)),
                 ..default()
             })),
             Transform::from_xyz(0.0, 0.5, 0.0),

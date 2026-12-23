@@ -176,7 +176,8 @@ fn spawn_showroom_rig(
             ));
             commands.spawn((
                 SpotLight {
-                    intensity: lumens,
+                    // `SSR_NO_SPOTS`: light from the environment map alone.
+                    intensity: if std::env::var("SSR_NO_SPOTS").is_ok() { 0.0 } else { lumens },
                     radius: lens_radius,
                     range: 40.0,
                     outer_angle: 0.42,
