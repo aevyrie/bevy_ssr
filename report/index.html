@@ -128,7 +128,7 @@ footer a{color:#fff}
     <div class="rule"></div><span class="tag l">Cycles</span><span class="tag r">Bevy, approximate SSR</span>
     <input type="range" min="0" max="100" value="50" aria-label="Compare Cycles and Bevy">
   </div>
-  <p class="cap" style="color:#a3a3aa">Drag to compare. Both untonemapped, same camera and exposure. The floor's brightness differs mostly because Cycles' ceiling panels are real area lights and its light bounces; Bevy lights the room from an environment map.</p>
+  <p class="cap" style="color:#a3a3aa">Drag to compare. Both untonemapped, same camera and exposure. Cycles' ceiling panels are real area lights and its light bounces; Bevy lights the room from an environment map that counts as infinitely far away, so the light strip's thin lines on the paint are missing.</p>
 </div></header>
 
 <nav><div class="scroll"><a href="#compare">Compare</a><a href="#changes">What changed</a><a href="#cost">Cost</a><a href="#open">Open issues</a><a href="#plugin">Plugin</a></div></nav>
@@ -148,7 +148,7 @@ footer a{color:#fff}
     <div class="rule"></div><span class="tag l" id="tl">Cycles</span><span class="tag r">Approximate (new default)</span>
     <input type="range" min="0" max="100" value="50" aria-label="Compare">
   </div>
-  <p class="cap">Approximate traces one mirror ray per traced pixel and blurs the result by how far the rays went and how rough the surface is. Stochastic, Bevy's existing mode, traces one random ray per pixel and leaves the noise for temporal antialiasing; these stills have none. The Bevy stills are from different builds of the work in progress.</p>
+  <p class="cap">Approximate traces one mirror ray per traced pixel and blurs the result by how far the rays went and how rough the surface is. Stochastic, Bevy's existing mode, traces one random ray per traced pixel and leaves the noise for temporal antialiasing. All Bevy stills are from the same build, traced at half resolution, with temporal antialiasing on.</p>
 </div></section>
 
 <section class="band alt" id="changes"><div class="wrap">
@@ -156,8 +156,11 @@ footer a{color:#fff}
   <div class="limits">
     <div><h3>Hi-Z ray march</h3><p>A pyramid of nearest depths lets the ray skip empty space in large steps, then march finely near surfaces. At the same cost it finds thin and distant hits the fixed-step march stepped over. It is an accuracy feature, not a speed-up.</p></div>
     <div><h3>Trace resolution</h3><p>Rays are traced at full, half or quarter resolution; half is the default. The final pass rebuilds each full-resolution pixel from the rays around it.</p></div>
-    <div><h3>Approximate mode, the default</h3><p>One mirror ray per traced pixel, blurred with a GGX-shaped kernel whose width follows the cone of reflected directions at the distance the rays went, stretched along the surface's normal as on a wet road. No noise, no history buffers, no reliance on temporal antialiasing. Stochastic stays as an option.</p></div>
+    <div><h3>Approximate mode, the default</h3><p>One mirror ray per traced pixel, blurred with a GGX-shaped kernel whose width follows the cone of reflected directions at the distance the rays went, stretched along the surface's normal as on a wet road. No noise, and it works without temporal antialiasing. Stochastic stays as an option.</p></div>
     <div><h3>Clear coat (upstream bug)</h3><p>With SSR on, the deferred pass leaves all environment reflections to the SSR pass, which was compiled without clear coat support, so clear-coated paint lost its sharp coat reflections. The SSR pass now adds them, using the traced hits.</p></div>
+    <div><h3>Runs after the opaque pass</h3><p>SSR now runs once everything opaque is drawn, so it reflects what the forward pass draws too, such as lamps and glowing strips. The bright patch on the showroom floor, which Cycles also shows, was missing before.</p></div>
+    <div><h3>Reads the last frame, with temporal antialiasing</h3><p>With temporal antialiasing on, approximate mode takes the colors its rays hit from the last antialiased frame, moved to where things are now. Those already include reflections, so reflections can show other reflections. In the showroom this flickers less with a still camera, and about as much as before in motion. Without temporal antialiasing, the current frame is used.</p></div>
+    <div><h3>No tile pattern</h3><p>Wide blurs showed faint bands in bright reflections, because their samples skipped every other texel to each side. The samples now lie in line, one texel apart.</p></div>
     <div><h3>Self-hits</h3><p>Rays that skim their own surface at a glancing angle and "hit" it a few texels on are now treated as misses, which removed isolated specks.</p></div>
     <div><h3>Defaults that look right</h3><p>The defaults are tuned against the Cycles references, so reflections look reasonable without tweaking.</p></div>
   </div>
@@ -165,21 +168,25 @@ footer a{color:#fff}
 
 <section class="band" id="cost"><div class="wrap">
   <h2>Cost</h2>
-  <p>Total GPU time of the reflection passes, 10th percentile of frame timings, helmet on a metallic floor at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 6. Apple GPUs overlap passes, so only totals are meaningful.</p>
+  <p>Total GPU time of the reflection passes, 10th percentile of frame timings, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2, twice each; repeats agreed within 0.04&nbsp;ms. Apple GPUs overlap passes, so only totals are meaningful.</p>
   <div class="tw"><table>
-    <tr><th>Trace resolution</th><th>Approximate</th><th>Stochastic</th></tr>
-    <tr><td>Half (default)</td><td class="n">3.13 ms</td><td class="n">3.16 ms</td></tr>
-    <tr><td>Full</td><td class="n">6.66 ms</td><td class="n">11.07 ms</td></tr>
+    <tr><th>Scene</th><th>Trace resolution</th><th>Approximate</th><th>Stochastic</th></tr>
+    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.80 ms</td><td class="n">2.93 ms</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.09 ms</td><td class="n">10.91 ms</td></tr>
+    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.30 ms</td><td class="n">5.26 ms</td></tr>
   </table></div>
-  <p class="cap">Taken before the latest blur changes; to be remeasured.</p>
+  <p class="cap">Approximate mode got slower: an earlier build took 3.13&nbsp;ms at half resolution and 6.66&nbsp;ms at full in the helmet scene. The blur has since become more accurate, and needs more samples. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
 </div></section>
 
 <section class="band alt" id="open"><div class="wrap">
   <h2>Open issues</h2>
   <div class="limits">
-    <div><h3>Contact reflections</h3><p>Where a tyre meets the floor, Cycles' reflection goes sharp; ours stays soft, with a faint light seam. The blur averages reflections of neighbouring pixels, some of which belong to the tyre itself. A prototype that instead reads the blurred scene around each pixel's own hit point is being tested.</p></div>
+    <div><h3>Speed</h3><p>Approximate mode costs more than stochastic. The blur and the final full-resolution pass are the first places to look.</p></div>
+    <div><h3>Fine metal parts</h3><p>Between closely spaced metal fins, as on a motorcycle engine, our reflections have much less contrast than Cycles'. Ambient occlusion is part of it: it darkens the bright edges too much.</p></div>
+    <div><h3>Stochastic and small bright lights</h3><p>Stochastic mode loses most of the light strip's reflection on the showroom floor, which Cycles and approximate mode both show.</p></div>
+    <div><h3>Contact reflections</h3><p>The light seam where a tyre meets the floor is mostly gone. A few bright specks remain at the contact, and some light still leaks in under the car's sill.</p></div>
     <div><h3>Thickness</h3><p>With a single depth layer, rays that pass behind an object can't tell a solid car from a thin floating capsule. 0.25&nbsp;m stays the default; the car scene needs 1&nbsp;m to stop rays slipping under its body.</p></div>
-    <div><h3>Clean-up</h3><p>The plugin still carries temporary test switches, and its example the timing harness and test scenes behind these results.</p></div>
+    <div><h3>Clean-up</h3><p>The plugin still carries its GPU timer, and its example the timing harness and test scenes behind these results.</p></div>
   </div>
 </div></section>
 
