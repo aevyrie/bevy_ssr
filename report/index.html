@@ -128,7 +128,7 @@ footer a{color:#fff}
     <div class="rule"></div><span class="tag l">Cycles</span><span class="tag r">Bevy, approximate SSR</span>
     <input type="range" min="0" max="100" value="50" aria-label="Compare Cycles and Bevy">
   </div>
-  <p class="cap" style="color:#a3a3aa">Drag to compare. Both untonemapped, same camera and exposure. Cycles' ceiling panels are real area lights and its light bounces; Bevy lights the room from an environment map that counts as infinitely far away, so the light strip's thin lines on the paint are missing.</p>
+  <p class="cap" style="color:#a3a3aa">Drag to compare. Both untonemapped, same camera and exposure. Cycles' ceiling panels are real area lights and its light bounces; Bevy lights the room from an environment map, placed on the room's walls by its parallax correction. The white spots on the fender and the bright lamp housings are errors of ours: see the open issues.</p>
 </div></header>
 
 <nav><div class="scroll"><a href="#compare">Compare</a><a href="#changes">What changed</a><a href="#cost">Cost</a><a href="#open">Open issues</a><a href="#plugin">Plugin</a></div></nav>
@@ -161,6 +161,9 @@ footer a{color:#fff}
     <div><h3>Runs after the opaque pass</h3><p>SSR now runs once everything opaque is drawn, so it reflects what the forward pass draws too, such as lamps and glowing strips. The bright patch on the showroom floor, which Cycles also shows, was missing before.</p></div>
     <div><h3>Reads the last frame, with temporal antialiasing</h3><p>With temporal antialiasing on, approximate mode takes the colors its rays hit from the last antialiased frame, moved to where things are now. Those already include reflections, so reflections can show other reflections. In the showroom this flickers less with a still camera, and about as much as before in motion. Without temporal antialiasing, the current frame is used.</p></div>
     <div><h3>No tile pattern</h3><p>Wide blurs showed faint bands in bright reflections, because their samples skipped every other texel to each side. The samples now lie in line, one texel apart.</p></div>
+    <div><h3>Curved surfaces</h3><p>A curved mirror shrinks what it reflects, so its blur covers fewer pixels than a flat one's, and on a pipe only around it, not along it. The blur now follows that. Before, car paint and handlebars were blurred as if flat, which left a large white blob on the car's fender.</p></div>
+    <div><h3>Parallax correction in the showroom</h3><p>The example now uses Bevy's parallax correction to place the environment map on the room's walls. The light strip's thin lines on the fender and door, which Cycles shows, are there now. This is scene setup, not part of the plugin, and only suits box-shaped rooms.</p></div>
+    <div><h3>Fewer environment map lookups</h3><p>The final pass now looks up the environment map only where a ray hit something that replaces it, and the clear coat's only for materials that have one.</p></div>
     <div><h3>Self-hits</h3><p>Rays that skim their own surface at a glancing angle and "hit" it a few texels on are now treated as misses, which removed isolated specks.</p></div>
     <div><h3>Defaults that look right</h3><p>The defaults are tuned against the Cycles references, so reflections look reasonable without tweaking.</p></div>
   </div>
@@ -168,20 +171,28 @@ footer a{color:#fff}
 
 <section class="band" id="cost"><div class="wrap">
   <h2>Cost</h2>
-  <p>Total GPU time of the reflection passes, median over frames, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2, twice each. Repeats agreed within 0.05&nbsp;ms, except where a range is given. Apple GPUs overlap passes, so only totals are meaningful.</p>
+  <p>Total GPU time of the reflection passes, median over frames, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2. Apple GPUs overlap passes, so only totals are exact.</p>
   <div class="tw"><table>
     <tr><th>Scene</th><th>Trace resolution</th><th>Approximate</th><th>Stochastic</th></tr>
-    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.9 ms</td><td class="n">3.0&ndash;5.4 ms</td></tr>
-    <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.2 ms</td><td class="n">11.0 ms</td></tr>
-    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.4 ms</td><td class="n">5.3 ms</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.5 ms</td><td class="n">3.0&ndash;5.4 ms *</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.2 ms *</td><td class="n">11.0 ms *</td></tr>
+    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.4 ms</td><td class="n">5.3 ms *</td></tr>
   </table></div>
-  <p class="cap">An earlier version of this page gave 3.13&nbsp;ms for approximate mode at half resolution. That was a 10th percentile, from an early build, and isn't comparable. The last build published before this one, timed again, has a median of 7.5&nbsp;ms or more in the helmet scene, and is slower than the current one in most back-to-back runs. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
+  <p class="cap">* From the previous build, not timed again since. The car was timed without the parallax correction; in a motorcycle scene in the same showroom, that added 0.2&nbsp;ms to the reflection passes. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
+  <p style="margin-top:28px">Roughly where approximate mode's time goes, at half resolution:</p>
+  <div class="tw"><table>
+    <tr><th>Scene</th><th>Rays</th><th>Tiles</th><th>Blur</th><th>Final full-resolution pass</th></tr>
+    <tr><td>Helmet, metal floor</td><td class="n">1.2 ms</td><td class="n">0.5 ms</td><td class="n">2.1 ms</td><td class="n">1.9 ms</td></tr>
+    <tr><td>Car showroom</td><td class="n">2.4 ms</td><td class="n">0.6 ms</td><td class="n">2.8 ms</td><td class="n">2.1 ms</td></tr>
+  </table></div>
+  <p class="cap">Medians of each pass on its own, so they don't add up to the totals exactly.</p>
 </div></section>
 
 <section class="band alt" id="open"><div class="wrap">
   <h2>Open issues</h2>
   <div class="limits">
-    <div><h3>Speed</h3><p>Approximate mode costs more than stochastic. The blur and the final full-resolution pass are the first places to look.</p></div>
+    <div><h3>Speed</h3><p>The biggest issue: approximate mode still costs more than stochastic. The blur and the final full-resolution pass take most of the time.</p></div>
+    <div><h3>Bright spots</h3><p>Small white spots remain on the car's fender and by its windscreen, and the lamp housings under the ceiling reflect far too much light. Cycles shows neither. The spots on the car are smaller than before, not gone.</p></div>
     <div><h3>Fine metal parts</h3><p>Between closely spaced metal fins, as on a motorcycle engine, our reflections have much less contrast than Cycles'. Ambient occlusion is part of it: it darkens the bright edges too much.</p></div>
     <div><h3>Stochastic and small bright lights</h3><p>Stochastic mode loses most of the light strip's reflection on the showroom floor, which Cycles and approximate mode both show.</p></div>
     <div><h3>Contact reflections</h3><p>The light seam where a tyre meets the floor is mostly gone. A few bright specks remain at the contact, and some light still leaks in under the car's sill.</p></div>
