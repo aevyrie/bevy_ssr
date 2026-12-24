@@ -45,7 +45,7 @@ import package::raymarch::{
 };
 import bevy_render::{
     view::View,
-    maths::orthonormalize,
+    maths::{orthonormalize, PI},
     utils::{octahedral_decode, octahedral_encode},
 };
 
@@ -521,6 +521,7 @@ fn ssr_trace_texel_to_pixel(texel: vec2<i32>) -> vec2<i32> {
 /// * Y is the world-space distance to the hit, or -1 for a miss.
 ///
 /// * Z is the PDF of the ray's direction, or zero for a mirror reflection.
+///   In approximate mode, what `ssr_pack_surface` packs.
 ///
 /// * W is the traced pixel's NDC depth, or zero if it wasn't traced.
 ///
@@ -612,6 +613,131 @@ struct SsrTraceResult {
     foot: f32,
 }
 
+/// How the blur of a reflection looks on screen, against that of a flat surface
+/// like it.
+struct SsrLobe {
+    /// How wide it is across its narrow axis, and along its long one, of the
+    /// flat surface's.
+    narrow: f32,
+    long: f32,
+    /// How wide it is across, of how long it is.
+    aspect: f32,
+    /// The direction of its long axis.
+    axis: vec2<f32>,
+}
+
+/// The blur of a flat surface, whose long axis is `ssr_long_axis`.
+fn ssr_flat_lobe(long_axis: vec2<f32>) -> SsrLobe {
+    let stretch = length(long_axis);
+    return SsrLobe(1.0, 1.0, 1.0 / stretch, long_axis / stretch);
+}
+
+/// How a curved surface blurs what it reflects, `distance` away.
+///
+/// A curved mirror shrinks what it reflects: from one pixel to the next, the
+/// point its ray lands on moves further than from a flat one, so the lobe,
+/// which is as wide there either way, covers fewer pixels. A pipe does so only
+/// around it, not along it. So this takes the ellipse that a flat surface blurs
+/// over on screen to where the rays land, and back through this surface.
+@if(SSR_TRACE && SSR_APPROXIMATE)
+fn ssr_curved_lobe(
+    pixel: vec2<i32>,
+    pbr_input: pbr_types::PbrInput,
+    depth: f32,
+    R: vec3<f32>,
+    distance: f32,
+) -> SsrLobe {
+    let first = vec2<i32>(view.main_pass_viewport.xy);
+    let last = first + vec2<i32>(view.main_pass_viewport.zw) - 1;
+    let landing = orthonormalize(R);
+    // How far the landing point moves, on this surface and on a flat one.
+    var curved: mat2x2<f32>;
+    var plane: mat2x2<f32>;
+    for (var axis = 0; axis < 2; axis += 1) {
+        // To the side where the depth changes the least, as the other may be
+        // past the surface's edge.
+        let step = select(vec2(0, 1), vec2(1, 0), axis == 0) * i32(ssr_settings.resolution_scale);
+        let before = clamp(pixel - step, first, last);
+        let after = clamp(pixel + step, first, last);
+        let depth_before = textureLoad(depth_prepass_texture, before, 0);
+        let depth_after = textureLoad(depth_prepass_texture, after, 0);
+        let use_before = all(after == pixel) ||
+            (any(before != pixel) && abs(depth_before - depth) < abs(depth_after - depth));
+        let neighbor = select(after, before, use_before);
+        let neighbor_depth = select(depth_after, depth_before, use_before);
+        let P = position_ndc_to_world(frag_coord_to_ndc(vec4(vec2<f32>(neighbor) + 0.5, neighbor_depth, 1.0)));
+        let gbuffer = textureLoad(deferred_prepass_texture, neighbor, 0);
+        let N = octahedral_decode(pbr_deferred_types::unpack_24bit_normal(gbuffer.a));
+        let V = pbr_functions::calculate_view(vec4(P, 1.0), is_orthographic());
+        let moved = P - pbr_input.world_position.xyz;
+        let side = select(1.0, -1.0, use_before);
+        curved[axis] = side * ((moved + distance * (reflect(-V, N) - R)) * landing).xy;
+        plane[axis] = side * ((moved + distance * (reflect(-V, pbr_input.N) - R)) * landing).xy;
+    }
+    let long_axis = ssr_long_axis(pbr_input.N, pbr_input.V);
+    var lobe = ssr_flat_lobe(long_axis);
+    let area = determinant(curved);
+    // All the rays land on one point.
+    if (abs(area) <= 1e-6 * abs(determinant(plane))) {
+        return lobe;
+    }
+    let to_screen = mat2x2(curved[1].y, -curved[0].y, -curved[1].x, curved[0].x) * plane;
+    let along = to_screen * lobe.axis / area;
+    let across = to_screen * vec2(-lobe.axis.y, lobe.axis.x) * lobe.aspect / area;
+    // The axes of the ellipse that these two span.
+    let xx = along.x * along.x + across.x * across.x;
+    let yy = along.y * along.y + across.y * across.y;
+    let xy = along.x * along.y + across.x * across.y;
+    let middle = 0.5 * (xx + yy);
+    let apart = length(vec2(0.5 * (xx - yy), xy));
+    // One that focuses instead blurs like a flat one, at most.
+    let longest = sqrt(middle + apart);
+    // Rays this far apart can't tell a blur narrower than level 0's from it:
+    // where the reflection shrinks to less, each would show as a dot.
+    let flat_width = 1.294 / 0.82 * lobe.aspect
+        * ssr_lobe_sigma(distance, depth_ndc_to_view_z(max(depth, 1e-7)), pbr_input.material.perceptual_roughness);
+    let least = min(lobe.aspect / max(flat_width, 1.0), longest);
+    let narrow = clamp(abs(along.x * across.y - along.y * across.x) / longest, least, max(lobe.aspect, least));
+    // Nor longer than 4 times its width, unless a flat one's is: each sample
+    // along it costs as much, and the further ones are of rays that say less
+    // of this surface.
+    let long = max(min(min(longest, 1.0), narrow / min(lobe.aspect, 0.25)), narrow);
+    if (abs(long - 1.0) < 0.02 && abs(narrow - lobe.aspect) < 0.02 * lobe.aspect) {
+        return lobe;
+    }
+    let angle = 0.5 * atan2(2.0 * xy, xx - yy);
+    return SsrLobe(min(narrow / lobe.aspect, 1.0), long, min(narrow / long, 1.0), vec2(cos(angle), sin(angle)));
+}
+
+/// Packs what the trace stores of a surface: its roughness and its lobe.
+@if(SSR_TRACE && SSR_APPROXIMATE)
+fn ssr_pack_surface(perceptual_roughness: f32, lobe: SsrLobe) -> u32 {
+    // The last angle stands for flat surfaces.
+    var angle = 1.0;
+    if (lobe.narrow < 1.0 || lobe.long < 1.0) {
+        angle = fract(atan2(lobe.axis.y, lobe.axis.x) / PI + 1.0) * 254.0 / 255.0;
+    }
+    return pack4x8unorm(vec4(perceptual_roughness, sqrt(lobe.narrow), lobe.aspect, angle));
+}
+
+/// The lobe that `ssr_pack_surface` packed, of a surface whose `ssr_long_axis`
+/// is `long_axis`.
+@if(SSR_RESOLVE)
+fn ssr_unpack_lobe(packed: u32, long_axis: vec2<f32>) -> SsrLobe {
+    var lobe = ssr_flat_lobe(long_axis);
+    let surface = unpack4x8unorm(packed);
+    if (surface.w < 1.0) {
+        let angle = surface.w * 255.0 / 254.0 * PI;
+        let axis = vec2(cos(angle), sin(angle));
+        lobe.narrow = surface.y * surface.y;
+        lobe.long = min(lobe.narrow * lobe.aspect / max(surface.z, 0.05), 1.0);
+        lobe.aspect = max(surface.z, 0.05);
+        // Away from the foot of what it reflects.
+        lobe.axis = select(-axis, axis, dot(axis, long_axis) >= 0.0);
+    }
+    return lobe;
+}
+
 @if(SSR_TRACE)
 fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
     var not_traced: SsrTraceResult;
@@ -657,6 +783,7 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
         let hit_world = position_ndc_to_world(vec3(ssr_depth_uv_to_ndc(result.hit_uv), hit_depth));
         distance = length(hit_world - pbr_input.world_position.xyz);
     }
+    var blur_scale = 1.0;
     var traced: SsrTraceResult;
     traced.ray = vec4(
         pack2x16unorm(octahedral_encode(ray.R)),
@@ -665,9 +792,16 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
         bitcast<u32>(max(frag_coord.z, 1e-7)),
     );
     // Mirror rays have no PDF to weigh them by, but their blur depends on how
-    // rough the surface is.
+    // rough the surface is, and how curved.
     @if(SSR_APPROXIMATE)
-    { traced.ray.z = bitcast<u32>(pbr_input.material.perceptual_roughness); }
+    {
+        var lobe = ssr_flat_lobe(ssr_long_axis(pbr_input.N, pbr_input.V));
+        if (result.hit) {
+            lobe = ssr_curved_lobe(vec2<i32>(pixel), pbr_input, frag_coord.z, ray.R, distance);
+        }
+        traced.ray.z = ssr_pack_surface(pbr_input.material.perceptual_roughness, lobe);
+        blur_scale = lobe.narrow;
+    }
     traced.hit = result.hit;
     traced.hit_uv = result.hit_uv;
     traced.blur_log2 = 0.0;
@@ -678,7 +812,7 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
         // own roughness. In units of a level's own blur, which across is 0.82
         // of its texels, from the pyramid's tents, the bilinear tap and the
         // pair of taps; see `ssr_blur_level`.
-        let reach = ssr_lobe_reach(distance, depth_ndc_to_view_z(max(frag_coord.z, 1e-7)));
+        let reach = blur_scale * ssr_lobe_reach(distance, depth_ndc_to_view_z(max(frag_coord.z, 1e-7)));
         // The blur is a Student-t of scale √2 α, 1.294 times the σ of
         // `ssr_lobe_sigma`; see `lobe_share`.
         traced.blur_log2 = log2(max(1.294 * reach / 0.82, 1e-3));
@@ -949,6 +1083,10 @@ struct SsrCone {
     along_axis: vec2<f32>,
     across_axis: vec2<f32>,
     nv: f32,
+    /// How wide the lobe is across, of how long.
+    aspect: f32,
+    /// The cosine between its long axis and the plane of incidence on screen.
+    incidence: f32,
     /// The elevation of the mirror ray over the surface, its tangent, and the
     /// square of its cosine.
     elevation: f32,
@@ -956,6 +1094,8 @@ struct SsrCone {
     cos2: f32,
     /// How wide the blur of this pixel's own rays is, of level 0's.
     own_scale: f32,
+    /// The same along the lobe, where a flat surface's is `own_scale` too.
+    own_length: f32,
     /// How much of this pixel its own rays hit in, and how far they went.
     own_part: f32,
     own_distance: f32,
@@ -1017,7 +1157,8 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurWideOutput {
     let frag_coord = vec4(vec2<f32>(ssr_trace_texel_to_pixel(texel)) + 0.5, bitcast<f32>(ray.w), 1.0);
     let gbuffer = textureLoad(deferred_prepass_texture, vec2<i32>(frag_coord.xy), 0);
     let pbr_input = pbr_input_from_deferred_gbuffer(frag_coord, gbuffer);
-    let wide = ssr_blur_wide(frag_coord, pbr_input, ssr_cone(frag_coord, pbr_input, 0.0, 0.0));
+    let wide = ssr_blur_wide(frag_coord, pbr_input, ssr_cone(frag_coord, pbr_input, 0.0, 0.0,
+        ssr_unpack_lobe(ray.z, ssr_long_axis(pbr_input.N, pbr_input.V))));
     output.hit = wide.hit;
     output.width = vec4(wide.blur, wide.miss, 0.0, 0.0);
     return output;
@@ -1040,7 +1181,8 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurOutput {
     let pbr_input = pbr_input_from_deferred_gbuffer(frag_coord, gbuffer);
     let distance = bitcast<f32>(ray.y);
     let blur = ssr_blur(frag_coord, pbr_input,
-        ssr_cone(frag_coord, pbr_input, max(distance, 0.0), select(0.0, 1.0, distance >= 0.0)));
+        ssr_cone(frag_coord, pbr_input, max(distance, 0.0), select(0.0, 1.0, distance >= 0.0),
+            ssr_unpack_lobe(ray.z, ssr_long_axis(pbr_input.N, pbr_input.V))));
     output.near = blur.near.hit;
     output.far = blur.far.hit;
     output.width = vec4(blur.near.blur, blur.near.miss, blur.far.blur, blur.far.miss);
@@ -1085,6 +1227,10 @@ fn approximate_ssr(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec
     var own_rays = 0.0;
     var own_hit = 0.0;
     var own_distance = 0.0;
+    let long_axis = ssr_long_axis(pbr_input.N, pbr_input.V);
+    var own_lobe = ssr_flat_lobe(long_axis);
+    var own_narrow = 0.0;
+    var own_long = 0.0;
     var near = vec4(0.0);
     var far = vec4(0.0);
     var width = vec4(0.0);
@@ -1111,6 +1257,9 @@ fn approximate_ssr(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec
             if (bitcast<f32>(ray.y) >= 0.0) {
                 own_hit += own_weight;
                 own_distance += own_weight * bitcast<f32>(ray.y);
+                let lobe = ssr_unpack_lobe(ray.z, long_axis);
+                own_narrow += own_weight * lobe.narrow;
+                own_long += own_weight * lobe.long;
             }
         }
     }
@@ -1137,7 +1286,9 @@ fn approximate_ssr(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec
     var blur = SsrBlur(SsrBlurLevel(near, width.x, width.y), SsrBlurLevel(far, width.z, width.w));
     let parts = ssr_blur_parts(blur);
     if (parts.x > 0.25 * (parts.x + parts.y)) {
-        let cone = ssr_cone(frag_coord, pbr_input, own_distance / max(own_hit, 1e-9), own_hit / own_rays);
+        own_lobe.narrow = own_narrow / max(own_hit, 1e-9);
+        own_lobe.long = own_long / max(own_hit, 1e-9);
+        let cone = ssr_cone(frag_coord, pbr_input, own_distance / max(own_hit, 1e-9), own_hit / own_rays, own_lobe);
         blur.near = ssr_sharpen(pbr_input, cone, blur.near, saturate(4.0 * parts.x / (parts.x + parts.y) - 1.0));
     }
     let hit = blur.near.hit + blur.far.hit;
@@ -1173,7 +1324,7 @@ fn ssr_blur_parts(blur: SsrBlur) -> vec2<f32> {
 
 /// The long axis on screen of the lobe that a surface reflects, whose narrow
 /// one is 1 long.
-@if(SSR_RESOLVE)
+@if(SSR_RESOLVE || (SSR_TRACE && SSR_APPROXIMATE))
 fn ssr_long_axis(N: vec3<f32>, V: vec3<f32>) -> vec2<f32> {
     // Where on screen the pixel moves to as its surface point moves along N.
     let view_normal = (view.view_from_world * vec4(N, 0.0)).xyz;
@@ -1216,7 +1367,7 @@ fn ssr_blurs_alike(ray: vec4<u32>, pbr_input: pbr_types::PbrInput) -> bool {
     let other_axis = ssr_long_axis(normal, pbr_input.V);
     // And so is how rough it is, which the trace pass stores in z.
     let spread = ssr_lobe_spread(pbr_input.material.perceptual_roughness);
-    let other_spread = ssr_lobe_spread(bitcast<f32>(ray.z));
+    let other_spread = ssr_lobe_spread(unpack4x8unorm(ray.z).x);
     return distance(axis, other_axis) <= 0.41421356 * min(length(axis), length(other_axis))
         && abs(spread - other_spread) <= 0.41421356 * min(spread, other_spread) + 1e-3;
 }
@@ -1247,13 +1398,15 @@ fn ssr_depth_gradient(pixel: vec2<i32>, depth: f32) -> vec2<f32> {
 }
 
 /// How the lobe of a pixel looks on screen, whose own rays went `own_distance`
-/// far on average where they hit, which they did in `own_part` of it.
+/// far on average where they hit, which they did in `own_part` of it, and whose
+/// surface is as curved as `lobe` says.
 @if(SSR_RESOLVE)
 fn ssr_cone(
     frag_coord: vec4<f32>,
     pbr_input: pbr_types::PbrInput,
     own_distance: f32,
     own_part: f32,
+    lobe: SsrLobe,
 ) -> SsrCone {
     var cone: SsrCone;
     let trace_coord = (frag_coord.xy - 0.5 - vec2<f32>(ssr_trace_offset())) / f32(ssr_settings.resolution_scale);
@@ -1273,7 +1426,9 @@ fn ssr_cone(
     // [1]: Tilting the half vector by δ within the plane of incidence turns
     // the reflected direction by 2δ, but across it by only 2δ (N·V).
     cone.nv = clamp(dot(pbr_input.N, pbr_input.V), 0.05, 1.0);
-    cone.along_axis = normalize(ssr_long_axis(pbr_input.N, pbr_input.V));
+    cone.along_axis = lobe.axis;
+    cone.aspect = lobe.aspect;
+    cone.incidence = dot(lobe.axis, normalize(ssr_long_axis(pbr_input.N, pbr_input.V)));
     cone.across_axis = vec2(-cone.along_axis.y, cone.along_axis.x);
 
     let sine = min(cone.nv, 0.9999);
@@ -1300,7 +1455,9 @@ fn ssr_cone(
     { cone.depth_gradient = ssr_depth_gradient(vec2<i32>(frag_coord.xy), frag_coord.z); }
     cone.own_part = own_part;
     cone.own_distance = own_distance;
-    cone.own_scale = mix(min(exp2(widest_level), 1.0), clamp(1.294 * sigma * cone.nv / 0.82, 1e-3, 1.4142135), own_part);
+    let own_blur = 1.294 * sigma * cone.nv / 0.82;
+    cone.own_scale = mix(min(exp2(widest_level), 1.0), clamp(lobe.narrow * own_blur, 1e-3, 1.4142135), own_part);
+    cone.own_length = mix(min(exp2(widest_level), 1.0), clamp(lobe.long * own_blur, 1e-3, 1.4142135), own_part);
     return cone;
 }
 
@@ -1394,7 +1551,7 @@ fn ssr_blur_level(
     let own_depth = ssr_plane_depth(frag_coord.z);
     let depth_change = max(exp2(f32(k)) * length(cone.depth_gradient), 2e-3 * abs(own_depth));
     let own_scale = select(1.0, cone.own_scale, k == 0u);
-    let width = 0.82 * own_scale / cone.nv;
+    let width = 0.82 * own_scale / cone.aspect;
     let along_variance = max(width * width - 0.42, 1e-6);
     let along_sigma = sqrt(along_variance);
     var spacing = 2.0;
@@ -1435,7 +1592,7 @@ fn ssr_blur_level(
                 // there and `near` from here. From behind the foot, none of
                 // it is in front of the lobe.
                 let foot = distance.x / reflection.a / exp2(f32(k));
-                let near = foot + side * t;
+                let near = foot + side * t * cone.incidence;
                 if (near <= 0.0) {
                     continue;
                 }
@@ -1449,7 +1606,8 @@ fn ssr_blur_level(
                 // of the stretch the tap covers.
                 let ends = max(vec2(foot) + vec2(-0.5, 0.5) * tap_spacing, vec2(0.0));
                 let seen = near / (cone.slope * cone.cos2 * along_sigma)
-                    * (atan2(ends * cone.slope, vec2(near)) - cone.elevation);
+                    * (atan2(ends * cone.slope, vec2(near)) - cone.elevation)
+                    - side * t * (1.0 - cone.incidence) / along_sigma;
                 let covered = gaussian_cdf(seen);
                 let seen_weight = (covered.y - covered.x) * lobe_share(blur, k, cone.count);
                 hit += seen_weight * reflection;
@@ -1473,7 +1631,7 @@ fn ssr_sharpen(
     level: SsrBlurLevel,
     fade: f32,
 ) -> SsrBlurLevel {
-    let sharp = fade * exp(-1.5 * cone.own_scale * cone.own_scale);
+    let sharp = fade * exp(-1.5 * cone.own_length * cone.own_length);
     var own = vec4(0.0);
     if (cone.own_part > 0.0) {
         own = ssr_follow_mirror(pbr_input, cone.own_distance);
@@ -1542,6 +1700,37 @@ fn ssr_lobe_reach(distance: f32, view_z: f32) -> f32 {
     return distance * ssr_texels_per_unit(-view_z + distance);
 }
 
+
+/// The specular light of the environment map that the rays of `trace_ssr`
+/// replace: both layers' of a material with a clearcoat.
+@if(ENVIRONMENT_MAP && !SSR_TRACE && !SSR_BLUR && !SSR_RESOLVE)
+fn ssr_environment_specular(
+    input: ptr<function, lighting::LightingInput>,
+    ranges: ptr<function, clustered_forward::ClusterableObjectIndexRanges>,
+) -> vec3<f32> {
+    // `true` leaves out the diffuse light.
+    return environment_map::environment_map_light(input, ranges, true).specular;
+}
+
+/// The specular light of the environment map from the base layer of a surface:
+/// `environment_map_light`, without the clearcoat, which that looks up even for
+/// materials that have none.
+@if(ENVIRONMENT_MAP && SSR_RESOLVE)
+fn ssr_environment_specular(
+    input: ptr<function, lighting::LightingInput>,
+    ranges: ptr<function, clustered_forward::ClusterableObjectIndexRanges>,
+) -> vec3<f32> {
+    // `true` leaves out the diffuse light.
+    let radiance = environment_map::compute_radiances(
+        (*input).layers[LAYER_BASE], ranges, (*input).P, true).radiance;
+    let F_ab = (*input).F_ab;
+    let Ems = 1.0 - (F_ab.x + F_ab.y);
+    let F0 = mix((*input).F0_dielectric, (*input).F0_metallic, (*input).metallic);
+    let occlusion = saturate(dot(F0, vec3(50.0 * 0.33)));
+    let dielectric = environment_map::compute_multiscatter((*input).F0_dielectric, F_ab, Ems, occlusion);
+    let metallic = environment_map::compute_multiscatter((*input).F0_metallic, F_ab, Ems, occlusion);
+    return mix(dielectric.FssEss, metallic.FssEss, (*input).metallic) * radiance;
+}
 
 @if(!SSR_TRACE && !SSR_BLUR)
 @fragment
@@ -1701,51 +1890,44 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var clusterable_object_index_ranges =
         clustered_forward::unpack_clusterable_object_index_ranges(cluster_index);
 
-    // Sample the environment map.
-    //
-    // We pass `true` for `found_diffuse_indirect` here because we only want
-    // the specular part; the diffuse part was already accumulated in the
-    // main PBR pass.
-    let environment_light = environment_map::environment_map_light(
-        &lighting_input, &clusterable_object_index_ranges, true);
-
-    // Accumulate the environment map light.
-    // Note that we multiply by (1.0 - ssr_hit * fade) to occlude the
-    // environment map where SSR hits.
-    let environment_scale = view.exposure * specular_occlusion;
-    var base_light = indirect_light +
-        environment_scale * environment_light.specular * (1.0 - ssr_hit * fade);
+    // Bevy's deferred lighting pass already added the environment map's
+    // specular light, not knowing that this pass replaces it. So take out as
+    // much of it as the rays that hit something replace, and where none did,
+    // there's no need to look it up.
+    let hit = ssr_hit * fade;
+    var replaced = vec3(0.0);
+    if (hit > 0.0) {
+        replaced = hit * ssr_environment_specular(&lighting_input, &clusterable_object_index_ranges);
+    }
 
     // A clearcoat reflects the same scene over the base layer, and on glossy
     // paint, most of what reflects. Its normal is the base layer's unless it
     // has a normal map of its own, so its mirror reflection follows the rays
-    // already traced. The environment map above holds both layers,
-    // `base * (1 - Fc)^2 + clearcoat * Fc` [1], so this takes the base layer's
-    // own part out and replaces the clearcoat's with the reflection the rays
-    // found, and the environment map's where they missed.
+    // already traced. The environment map's light holds both layers,
+    // `base * (1 - Fc)^2 + clearcoat * Fc` [1], so this replaces each layer's
+    // part by what its own rays hit.
     //
     // [1]: https://google.github.io/filament/Filament.md.html#lighting/imagebasedlights/clearcoat
     @if(STANDARD_MATERIAL_CLEARCOAT && SSR_RESOLVE) {
     if (clearcoat > 0.0) {
         let Fc = (0.04 + 0.96 * pow(1.0 - clearcoat_NdotV, 5.0)) * clearcoat;
-        var base_only_input = lighting_input;
-        base_only_input.clearcoat_strength = 0.0;
-        let base_environment = environment_map::environment_map_light(
-            &base_only_input, &clusterable_object_index_ranges, true).specular;
         let inv_Fc = (1.0 - Fc) * (1.0 - Fc);
-        let clearcoat_environment = environment_light.specular - base_environment * inv_Fc;
+        indirect_light *= inv_Fc;
+        replaced *= inv_Fc;
         var clearcoat_input = pbr_input;
         clearcoat_input.N = clearcoat_N;
         let clearcoat_ssr = upsample_ssr(frag_coord, clearcoat_input, true);
-        base_light = (indirect_light + environment_scale * base_environment * (1.0 - ssr_hit * fade)) * inv_Fc
-            + clearcoat_ssr.rgb * Fc * fade
-            + environment_scale * clearcoat_environment * (1.0 - clearcoat_ssr.a * fade);
+        let clearcoat_hit = clearcoat_ssr.a * fade;
+        if (clearcoat_hit > 0.0) {
+            // `true` leaves out the diffuse light.
+            let radiance = environment_map::compute_radiances(lighting_input.layers[LAYER_CLEARCOAT],
+                &clusterable_object_index_ranges, world_position, true).radiance;
+            indirect_light += clearcoat_ssr.rgb * Fc * fade;
+            replaced += radiance * Fc * clearcoat_hit;
+        }
     }
     }
-    // Bevy's deferred lighting pass already added the environment map's
-    // specular light, not knowing that this pass replaces it, so take that
-    // out.
-    indirect_light = base_light - environment_scale * environment_light.specular;
+    indirect_light -= view.exposure * specular_occlusion * replaced;
 }
 
     // Write the results. Taking out the environment map's light can leave a
