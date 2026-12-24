@@ -101,6 +101,27 @@ pub fn camera(images: &mut Assets<Image>) -> impl Bundle {
     )
 }
 
+/// A reflection probe that places the camera's environment map on the room's walls, so that
+/// surfaces reflect the part of the room that they face from where they are, rather than from
+/// [`ENVIRONMENT_ORIGIN`].
+///
+/// The probe is a cube, as a stretched one would sample its map in stretched directions, and
+/// stops short of the side walls, which keep the light that their color was chosen for. The
+/// map's room is a centimeter larger than the real one, so that no surface lies right on its
+/// boundary, which mottles it.
+pub fn probe(light: EnvironmentMapLight) -> impl Bundle {
+    let size = 2.0 * (ROOM_HALF.x - 0.01);
+    let room = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y) + 0.01;
+    (
+        LightProbe {
+            falloff: Vec3::new(0.0, 0.0, 0.25),
+        },
+        light,
+        bevy::light::ParallaxCorrection::Custom(room / size),
+        Transform::from_translation(ENVIRONMENT_ORIGIN).with_scale(Vec3::splat(size)),
+    )
+}
+
 const LAMP_LUMINANCE: f32 = 1.0e9;
 
 /// The luminance of a spotlight's beam averaged over its lens, in cd/m², which sets the light's
@@ -443,8 +464,8 @@ fn showroom_panels() -> Vec<Panel> {
 
 static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::new(showroom_panels);
 
-/// Where the environment map is seen from: the room's middle. (Bevy's reflection probes would
-/// place its reflections on the room's box, but they mottle the walls.)
+/// Where the environment map is seen from: the room's middle. [`probe`] places its reflections
+/// on the room's box.
 const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
 
 /// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`], as a

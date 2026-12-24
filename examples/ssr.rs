@@ -848,6 +848,8 @@ fn setup(
             let mut q = world.query_filtered::<Entity, With<Camera3d>>();
             let e = q.single(world).unwrap();
             world.entity_mut(e).insert(bundle).remove::<Skybox>();
+            let light = world.get::<EnvironmentMapLight>(e).unwrap().clone();
+            world.spawn(studio::probe(light));
             if let Some(look) = studio::look() {
                 world.entity_mut(e).insert(look);
             }
