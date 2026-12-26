@@ -28,11 +28,23 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // Weight by inverse brightness, like antialiasing does. Otherwise, a bright light
     // behind an object would outshine the object in every block along its edge.
-    var sum = vec4(0.0);
-    for (var i = 0; i < 4; i += 1) {
-        let texel = min(first + vec2(i & 1, i >> 1u), last);
+    //
+    // This averages the 9 blocks at offsets of up to one pixel. With the block alone, the edges of a light would lose more light
+    // where they fall inside of a block than between two, which shows as a grid.
+    var weighted: array<vec4<f32>, 16>;
+    for (var i = 0; i < 16; i += 1) {
+        let texel = clamp(first + vec2(i % 4, i / 4) - 1, vec2(0), last);
         let color = clamp(textureLoad(taa_output, texel, 0).rgb, least, most);
-        sum += ssr_brightness_weight(color) * vec4(color, 1.0);
+        weighted[i] = ssr_brightness_weight(color) * vec4(color, 1.0);
     }
-    return vec4(sum.rgb / sum.a, 1.0);
+    var average = vec3(0.0);
+    for (var i = 0; i < 9; i += 1) {
+        let corner = vec2(i % 3, i / 3);
+        let j = corner.x + 4 * corner.y;
+        let sum = weighted[j] + weighted[j + 1] + weighted[j + 4] + weighted[j + 5];
+        // A tent filter, which counts every pixel edge equally.
+        let weight = select(vec2(0.25), vec2(0.5), corner == vec2(1));
+        average += weight.x * weight.y * sum.rgb / sum.a;
+    }
+    return vec4(average, 1.0);
 }
