@@ -51,10 +51,11 @@ pub static ARMED: AtomicBool = AtomicBool::new(true);
 const PYRAMID_LABEL: &str = "ssr_depth_pyramid";
 
 /// The passes after it in the order that they run, by the names that they're reported under and their labels.
-const PASSES: [(&str, &str); 5] = [
+const PASSES: [(&str, &str); 6] = [
     ("trace", "ssr_trace"),
     // Blurs the reflections into a pyramid too.
     ("tiles", "ssr_reflection_pyramid"),
+    ("blur_far", "ssr_blur_far"),
     ("blur_wide", "ssr_blur_wide"),
     ("blur", "ssr_blur"),
     ("resolve", "ssr"),

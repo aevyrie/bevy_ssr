@@ -11,8 +11,8 @@ use bevy::{
 /// support. This can write them at the beginning and end of each pass instead.
 ///
 /// Each pass is identified by its label, in the order that they run:
-/// `ssr_depth_pyramid`, `ssr_trace`, `ssr_reflection_pyramid`, `ssr_blur_wide`,
-/// `ssr_blur`, `ssr` and `ssr_history`. The first and third are compute passes.
+/// `ssr_depth_pyramid`, `ssr_trace`, `ssr_reflection_pyramid`, `ssr_blur_far`,
+/// `ssr_blur_wide`, `ssr_blur`, `ssr` and `ssr_history`. The first and third are compute passes.
 /// Passes that a view doesn't need are skipped.
 pub trait SsrPassTimestamps: Send + Sync + 'static {
     /// Called with the descriptor of each compute pass before it begins.
