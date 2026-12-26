@@ -1,10 +1,19 @@
-//! TEMP-SSR-STUDIO: the car showroom from the lens flare evaluation, ported to
-//! try screen space reflections on (`SSR_MODEL=car`). Not part of the example.
-#![allow(dead_code)]
+//! The car showroom from the lens flare evaluation (`SSR_MODEL=car`).
+//!
+//! Its `LF_*` variables have the names that they have there.
 
-use bevy::prelude::*;
-use bevy::render::render_resource::TextureFormat;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use bevy::{
+    camera::{Exposure, ShadowLodOrigin},
+    core_pipeline::tonemapping::Tonemapping,
+    light::Skybox,
+    pbr::{ContactShadows, ScreenSpaceAmbientOcclusion},
+    prelude::*,
+    render::render_resource::TextureFormat,
+};
+
+use crate::env;
 
 /// A non-negative `f32` as half-float bits, rounded to nearest.
 fn f16_bits(v: f32) -> u16 {
@@ -25,20 +34,8 @@ fn f16_bits(v: f32) -> u16 {
     half as u16
 }
 
-fn vec3_env(key: &str) -> Option<Vec3> {
-    let v: Vec<f32> = std::env::var(key).ok()?.split(',').filter_map(|x| x.parse().ok()).collect();
-    (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
-}
-
 /// Set once the car's paint has been found, so the harness can wait for it.
 pub static CAR_READY: AtomicBool = AtomicBool::new(false);
-
-fn env<T: std::str::FromStr>(key: &str) -> Option<T> {
-    std::env::var(key).ok()?.parse().ok()
-}
-fn flag(key: &str) -> bool {
-    std::env::var(key).is_ok_and(|v| v != "0")
-}
 
 /// Spawns the car and the showroom around it.
 pub fn spawn(
@@ -58,47 +55,47 @@ pub fn spawn(
     spawn_showroom_panels(commands, meshes, materials);
 }
 
-/// `SSR_CAR_LOOK=1`: the flare evaluation's look, ACES tonemapping and a 40
-/// degree field of view, rather than the SSR example's.
-pub fn look() -> Option<impl Bundle> {
-    flag("SSR_CAR_LOOK").then(|| {
-        (
-            bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
+/// Sets the camera up for the showroom: its environment, exposure and pose.
+///
+/// `SSR_CAR_T=seconds` is the time along the flare evaluation's camera moves. `SSR_CAR_LOOK=1`
+/// gives its look, ACES tonemapping and a 40 degree field of view, rather than the SSR example's.
+pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Assets<Image>) {
+    let (diffuse, specular) = studio_environment();
+    let light = EnvironmentMapLight {
+        diffuse_map: images.add(diffuse),
+        specular_map: images.add(specular),
+        intensity: STUDIO_RADIANCE,
+        ..default()
+    };
+    let mut camera = commands.entity(camera);
+    camera
+        .insert((
+            studio_camera(env::value("SSR_CAR_T").unwrap_or(2.0)),
+            Exposure { ev100: 14.9 },
+            light.clone(),
+            // As the flare evaluation: darkens the room's light where the car meets the floor and
+            // in its creases, over about the gap under it.
+            ScreenSpaceAmbientOcclusion {
+                radius: 0.5,
+                ..default()
+            },
+            // As the flare evaluation: sharper spotlight shadows where the tires meet the floor.
+            ContactShadows::default(),
+            // Shadow detail is chosen around this camera. Without this, the spotlights' shadows
+            // are lost when it renders offscreen, as it does in a capture.
+            ShadowLodOrigin,
+        ))
+        .remove::<Skybox>();
+    if env::is_on("SSR_CAR_LOOK") {
+        camera.insert((
+            Tonemapping::AcesFitted,
             Projection::Perspective(PerspectiveProjection {
                 fov: 40f32.to_radians(),
                 ..default()
             }),
-        )
-    })
-}
-
-/// The camera's components for the showroom: its environment, exposure and pose.
-pub fn camera(images: &mut Assets<Image>) -> impl Bundle {
-    let (diffuse, specular) = studio_environment();
-    // `SSR_CAR_T=seconds` along the flare evaluation's camera moves.
-    let t = env::<f32>("SSR_CAR_T").unwrap_or(2.0);
-    (
-        studio_camera(t),
-        bevy::camera::Exposure { ev100: 14.9 },
-        EnvironmentMapLight {
-            diffuse_map: images.add(diffuse),
-            specular_map: images.add(specular),
-            intensity: STUDIO_RADIANCE,
-            ..default()
-        },
-        // As the flare evaluation: sharper spotlight shadows where the tyres
-        // meet the floor, and shadow detail chosen around this camera, which
-        // renders offscreen in the harness (without it, the spotlights'
-        // shadows are lost).
-        // As the flare evaluation: darkens the room's light where the car
-        // meets the floor and in its creases, over about the gap under it.
-        bevy::pbr::ScreenSpaceAmbientOcclusion {
-            radius: 0.5,
-            ..default()
-        },
-        bevy::pbr::ContactShadows::default(),
-        bevy::camera::ShadowLodOrigin,
-    )
+        ));
+    }
+    commands.spawn(probe(light));
 }
 
 /// A reflection probe that places the camera's environment map on the room's walls, so that
@@ -109,7 +106,7 @@ pub fn camera(images: &mut Assets<Image>) -> impl Bundle {
 /// stops short of the side walls, which keep the light that their color was chosen for. The
 /// map's room is a centimeter larger than the real one, so that no surface lies right on its
 /// boundary, which mottles it.
-pub fn probe(light: EnvironmentMapLight) -> impl Bundle {
+fn probe(light: EnvironmentMapLight) -> impl Bundle {
     let size = 2.0 * (ROOM_HALF.x - 0.01);
     let room = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y) + 0.01;
     (
@@ -134,8 +131,8 @@ fn spawn_showroom_rig(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    // `LF_LAMP=metres`: the lamps' lens radius, 0.07 by default.
-    let lens_radius = env::<f32>("LF_LAMP").unwrap_or(0.07);
+    // `LF_LAMP=meters`: the lamps' lens radius, 0.07 by default.
+    let lens_radius: f32 = env::value("LF_LAMP").unwrap_or(0.07);
     const HEIGHT: f32 = ROOM_HEIGHT - 0.6;
     let housing = meshes.add(Cylinder::new(lens_radius + 0.025, 0.24));
     let lens = meshes.add(Circle::new(lens_radius));
@@ -163,8 +160,8 @@ fn spawn_showroom_rig(
         * lens_radius
         * 4.0
         * std::f32::consts::PI;
-    // Powder-coated black, as a showroom's rig is.
-    // Matte, so the light ceiling doesn't sheen it grey.
+    // Powder-coated black, as a showroom's rig is, and matte, so that the light ceiling doesn't
+    // sheen it gray.
     let truss = materials.add(StandardMaterial {
         base_color: Color::srgb(0.01, 0.01, 0.01),
         perceptual_roughness: 0.8,
@@ -198,7 +195,11 @@ fn spawn_showroom_rig(
             commands.spawn((
                 SpotLight {
                     // `SSR_NO_SPOTS`: light from the environment map alone.
-                    intensity: if std::env::var("SSR_NO_SPOTS").is_ok() { 0.0 } else { lumens },
+                    intensity: if env::is_on("SSR_NO_SPOTS") {
+                        0.0
+                    } else {
+                        lumens
+                    },
                     radius: lens_radius,
                     range: 40.0,
                     outer_angle: 0.42,
@@ -229,7 +230,7 @@ fn spawn_showroom_rig(
 }
 
 /// A box truss, as stage lights hang from: four tube chords `SIDE` apart along Z, `length` long,
-/// laced with diagonals on every face, its bottom face centred on `bottom`.
+/// laced with diagonals on every face, its bottom face centered on `bottom`.
 fn spawn_truss(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -280,7 +281,7 @@ fn spawn_truss(
 
 /// The showroom's walls, floor and ceiling: white and lit all over, as a car showroom is. They
 /// take their light from the environment map, which holds the room as its light panels light
-/// it, so each surface's colour is chosen to give it the luminance the map has for it (see
+/// it, so each surface's color is chosen to give it the luminance the map has for it (see
 /// [`studio_radiance`]).
 fn spawn_showroom_room(
     commands: &mut Commands,
@@ -345,7 +346,7 @@ fn spawn_showroom_room(
     ));
 }
 
-/// The showroom's floor half-size, x by z, and its height, in metres.
+/// The showroom's floor half-size, x by z, and its height, in meters.
 const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
 const ROOM_HEIGHT: f32 = 4.0;
 /// The depth of the black band the ceiling's paint runs down the walls into, as a showroom's
@@ -353,14 +354,16 @@ const ROOM_HEIGHT: f32 = 4.0;
 const BAND: f32 = 0.8;
 
 /// The luminance of the showroom's walls, ceiling and floor, as fractions of
-/// [`STUDIO_RADIANCE`]: light grey walls, about a twelfth of the exposure's white, a black
+/// [`STUDIO_RADIANCE`]: light gray walls, about a twelfth of the exposure's white, a black
 /// ceiling around the light tiles, and a dark floor, for contrast under the car.
 const WALL: f32 = 0.6;
 const CEILING: f32 = 0.005;
 const FLOOR: f32 = 0.03;
 
 /// Readies the studio's car for a beauty shot: red pigment under a glossy clear coat, which
-/// gives the paint its reflections, and hides the Porsche model's own coat shell and baked
+/// gives the paint its reflections, and hides the Porsche model's own coat shell.
+///
+/// `SSR_CAR_METALLIC=1` makes it a metallic red instead.
 pub fn polish_car(
     parts: Query<
         (
@@ -380,7 +383,7 @@ pub fn polish_car(
         if name.0 == "paint"
             && let Some(mut paint) = materials.get_mut(&material.0)
         {
-            paint_car(&mut paint, flag("SSR_CAR_METALLIC"));
+            paint_car(&mut paint, env::is_on("SSR_CAR_METALLIC"));
             CAR_READY.store(true, Ordering::Relaxed);
         }
     }
@@ -404,7 +407,6 @@ fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
         paint.reflectance = 0.1;
     }
 }
-
 
 /// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about a tenth of the
 /// exposure's white (about 4 × 10⁵ cd/m² at EV 14.9).
@@ -430,7 +432,7 @@ impl Panel {
 }
 
 /// The showroom's light panels: a light ceiling over the car, three tiles by five, about
-/// a third of the exposure's white, whose reflections run over the car's roof, bonnet and
+/// a third of the exposure's white, whose reflections run over the car's roof, hood and
 /// floor; and a thin, hot LED line along each long wall at the car's height, which draws a
 /// line down its flanks and flares.
 fn showroom_panels() -> Vec<Panel> {
@@ -470,7 +472,7 @@ const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
 
 /// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`], as a
 /// fraction of [`STUDIO_RADIANCE`]: the wall, floor or ceiling it meets, and any light panel.
-/// The panels' edges are softened over a centimetre, so filtering doesn't alias.
+/// The panels' edges are softened over a centimeter, so filtering doesn't alias.
 fn studio_radiance(d: Vec3) -> f32 {
     let box_half = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y);
     let t = (box_half / d.abs().max(Vec3::splat(1e-6))).min_element();
@@ -595,11 +597,8 @@ fn studio_environment() -> (Image, Image) {
             (5, -d.x / a.z, -d.y / a.z)
         }
     };
-    // Runs `f` for each face, in parallel where there are threads.
+    // Runs `f` for each face, in parallel.
     fn per_face<T: Send>(f: impl Fn(u32) -> T + Sync) -> Vec<T> {
-        #[cfg(target_arch = "wasm32")]
-        return (0..6).map(f).collect();
-        #[cfg(not(target_arch = "wasm32"))]
         std::thread::scope(|scope| {
             let f = &f;
             let handles: Vec<_> = (0..6).map(|i| scope.spawn(move || f(i))).collect();
@@ -761,30 +760,26 @@ fn studio_environment() -> (Image, Image) {
 
 /// The studio's camera at `t` seconds: a sequence of shots, each with its own slow move, cut
 /// together.
+///
+/// `LF_CAM=x,y,z` and `LF_LOOK=x,y,z`, together, place it instead, looking from the one at the
+/// other.
 fn studio_camera(t: f32) -> Transform {
-    if let (Some(from), Some(at)) = (vec3_env("LF_CAM"), vec3_env("LF_LOOK")) {
-        return Transform::from_translation(from).looking_at(at, Vec3::Y);
-    }
-    // With the softbox, low in front of the car, sliding across it, so the car's outline cuts
-    // into the panel behind it.
-    if env::<f32>("LF_SOFTBOX").is_some() {
-        let x = -1.6 + 0.35 * t;
-        return Transform::from_xyz(x, 0.45, 3.3)
-            .looking_at(Vec3::new(0.4 * x, 1.25, -8.5), Vec3::Y);
+    if let (Some(from), Some(at)) = (env::list("LF_CAM"), env::list("LF_LOOK")) {
+        return Transform::from_translation(Vec3::from_array(from))
+            .looking_at(Vec3::from_array(at), Vec3::Y);
     }
     const SHOT: f32 = 4.5;
     let shot = (t / SHOT) as u32 % 5;
-    let s = (t % SHOT) / SHOT;
     // A steady pace, so each shot is already moving when it cuts in.
-    let e = s;
+    let s = (t % SHOT) / SHOT;
     let look = |from: Vec3, at: Vec3| Transform::from_translation(from).looking_at(at, Vec3::Y);
     match shot {
         // Low at the front three-quarter, orbiting toward the nose and rising a little, so the
         // far lamps sweep across the top of the frame.
         0 => {
-            let angle = (40.0 + 26.0 * e).to_radians();
+            let angle = (40.0 + 26.0 * s).to_radians();
             look(
-                Vec3::new(0.2 + 5.4 * angle.cos(), 0.45 + 0.2 * e, 5.4 * angle.sin()),
+                Vec3::new(0.2 + 5.4 * angle.cos(), 0.45 + 0.2 * s, 5.4 * angle.sin()),
                 Vec3::new(0.2, 1.2, 0.0),
             )
         }
@@ -792,25 +787,24 @@ fn studio_camera(t: f32) -> Transform {
         // turning to keep the car in frame: it opens on the front three-quarter and settles on
         // the rear.
         1 => {
-            let z = 2.8 - 5.6 * e;
-            look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, 0.8 - 1.6 * e))
+            let z = 2.8 - 5.6 * s;
+            look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, 0.8 - 1.6 * s))
         }
         // Low at the rear three-quarter, drifting sideways, so the lamps sweep across the top of
         // the frame.
         2 => look(
-            Vec3::new(4.4, 0.45, -3.4).lerp(Vec3::new(3.2, 0.45, -4.4), e),
+            Vec3::new(4.4, 0.45, -3.4).lerp(Vec3::new(3.2, 0.45, -4.4), s),
             Vec3::new(0.0, 1.3, 0.0),
         ),
         // Crane up over the roof from the left side.
         3 => look(
-            Vec3::new(-4.2, 0.6 + 2.6 * e, 0.8),
+            Vec3::new(-4.2, 0.6 + 2.6 * s, 0.8),
             Vec3::new(0.0, 0.7, 0.1),
         ),
         // Head on and low, pulling back, the rig above the car.
         _ => look(
-            Vec3::new(0.4, 0.4, 4.2).lerp(Vec3::new(0.6, 0.45, 5.4), e),
+            Vec3::new(0.4, 0.4, 4.2).lerp(Vec3::new(0.6, 0.45, 5.4), s),
             Vec3::new(0.0, 1.4, 0.0),
         ),
     }
 }
-

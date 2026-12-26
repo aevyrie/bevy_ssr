@@ -1663,8 +1663,6 @@ name = "bevy_ssr"
 version = "0.1.0"
 dependencies = [
  "bevy",
- "gpuq",
- "wgpu",
 ]
 
 [[package]]
@@ -2887,13 +2885,6 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
-]
-
-[[package]]
-name = "gpuq"
-version = "0.1.0"
-dependencies = [
- "libc",
 ]
 
 [[package]]

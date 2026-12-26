@@ -1,0 +1,28 @@
+[package]
+name = "ssr_harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+description = "Captures and times bevy_ssr's test scenes, for its report"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace, so that `bevy_ssr` builds without `gpuq`, which isn't public.
+[workspace]
+
+[dependencies]
+bevy_ssr = { path = ".." }
+# The same Bevy as `bevy_ssr`'s, with the features that its example is built with.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bluenoise_texture", "bevy_feathers", "jpeg", "free_camera"] }
+# The machine's GPU queue: the harness compiles and loads outside it, then renders in its slots.
+gpuq = { path = "../../gpuq" }
+# Timestamp queries. Same version as Bevy's, so the types unify.
+wgpu = { version = "30", default-features = false }
+
+# Lints and profiles aren't shared between workspaces, so these repeat `bevy_ssr`'s.
+[lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+
+[profile.release]
+debug = "line-tables-only"
