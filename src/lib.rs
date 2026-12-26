@@ -51,7 +51,7 @@ pub use timestamps::{SsrPassTimestamps, SsrTimestamps};
 use pipeline::{
     ScreenSpaceReflectionsBlurPipelineIds, ScreenSpaceReflectionsPass,
     ScreenSpaceReflectionsTracePipelineId, SsrBevyFeatures, init_screen_space_reflections_pipeline,
-    init_ssr_depth_pyramid_pipelines, init_ssr_reflection_pyramid_pipeline,
+    init_ssr_depth_pyramid_pipelines, init_ssr_reflection_pyramid_pipelines,
     init_ssr_tile_pipelines,
 };
 use prepare::{
@@ -315,7 +315,7 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
                 (
                     init_screen_space_reflections_pipeline.after(MeshPipelineSystems),
                     init_ssr_depth_pyramid_pipelines,
-                    init_ssr_reflection_pyramid_pipeline,
+                    init_ssr_reflection_pyramid_pipelines,
                     init_ssr_tile_pipelines,
                 ),
             )
