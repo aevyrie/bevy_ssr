@@ -182,13 +182,28 @@ fn ssr_raymarch(R_world: vec3<f32>, P_world: vec3<f32>, jitter: f32) -> DepthRay
 /// Depth is constant within a texel, so a ray moving away from the camera can
 /// fall behind its own starting texel. Bilinear depth normally prevents this,
 /// but not next to a silhouette, where it blends in the nearer object.
+///
+/// The ray ends at `max_distance`, in world units, or at the edge of the view if
+/// that's 0.
 fn ssr_raymarch_skip_self(
     R_world: vec3<f32>,
     P_world: vec3<f32>,
     N_world: vec3<f32>,
     jitter: f32,
+    max_distance: f32,
 ) -> DepthRayMarchResult {
     var raymarch = ssr_raymarch_setup(R_world, P_world, jitter);
+    if (max_distance > 0.0) {
+        let end_cs = position_world_to_ndc(P_world + R_world * max_distance);
+        // Behind the camera, the depth is negative, and the ray leaves the view
+        // first.
+        if (end_cs.z > 0.0) {
+            let delta_cs = raymarch.ray_end_cs - raymarch.ray_start_cs;
+            let end_t = dot(end_cs.xy - raymarch.ray_start_cs.xy, delta_cs.xy)
+                / max(dot(delta_cs.xy, delta_cs.xy), 1e-12);
+            raymarch.ray_end_cs = raymarch.ray_start_cs + delta_cs * saturate(end_t);
+        }
+    }
     var result = depth_ray_march_march(&raymarch);
     if (result.hit && ssr_hit_own_surface(result.hit_uv, R_world, P_world, N_world)) {
         let delta_cs = raymarch.ray_end_cs - raymarch.ray_start_cs;

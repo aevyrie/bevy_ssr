@@ -212,6 +212,16 @@ fn ssr_depth_weight(origin_depth: f32, view_z: f32) -> f32 {
     return exp(-SSR_DEPTH_REJECTION * abs(depth_ndc_to_view_z(origin_depth) - view_z) / scale);
 }
 
+/// How far to trace a pixel's own ray at the edge of a reflected object, relative
+/// to the average hit distance of the nearest rays. Some of those missed, so
+/// there's rarely anything to hit beyond the object.
+const SSR_EDGE_RAY_LENGTH: f32 = 1.5;
+
+/// The normal of the last ray that `ssr_resolve_mirror` traced for this pixel, and
+/// what that returned. A clearcoat usually has the same normal as its base layer.
+@if(SSR_APPROXIMATE) var<private> ssr_last_normal: vec3<f32>;
+@if(SSR_APPROXIMATE) var<private> ssr_last_reflection: vec4<f32>;
+
 /// Finds the mirror reflection of a pixel, given the average hit distance of the
 /// nearest rays and the fraction of them that hit. Alpha is 1 for a hit and 0 for
 /// a miss.
@@ -224,12 +234,21 @@ fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fra
     if (hit_fraction >= 0.999) {
         return ssr_sample_mirror(pbr_input, hit_distance);
     }
-    let result = ssr_raymarch_skip_self(
-        reflect(-pbr_input.V, pbr_input.N), pbr_input.world_position.xyz, pbr_input.N, 1.0);
-    if (!result.hit) {
-        return vec4(0.0);
+    if (any(ssr_last_normal != pbr_input.N)) {
+        ssr_last_normal = pbr_input.N;
+        ssr_last_reflection = vec4(0.0);
+        let result = ssr_raymarch_skip_self(
+            reflect(-pbr_input.V, pbr_input.N),
+            pbr_input.world_position.xyz,
+            pbr_input.N,
+            1.0,
+            SSR_EDGE_RAY_LENGTH * hit_distance,
+        );
+        if (result.hit) {
+            ssr_last_reflection = ssr_hit_radiance(result.hit_uv);
+        }
     }
-    return ssr_hit_radiance(result.hit_uv);
+    return ssr_last_reflection;
 }
 
 /// Samples the mirror reflection of a pixel at a given hit distance. Alpha is 1

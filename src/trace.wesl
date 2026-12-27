@@ -168,7 +168,7 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
     // Index the noise by trace texel rather than by pixel, so that neighboring
     // rays form a blue noise pattern.
     let ray = ssr_sample_ray(pbr_input, in.position.xy);
-    let result = ssr_raymarch_skip_self(ray.R, pbr_input.world_position.xyz, pbr_input.N, ray.jitter);
+    let result = ssr_raymarch_skip_self(ray.R, pbr_input.world_position.xyz, pbr_input.N, ray.jitter, 0.0);
     var hit_distance = -1.0;
     if (result.hit) {
         hit_distance = distance(ssr_world_position(result.hit_uv), pbr_input.world_position.xyz);
