@@ -692,7 +692,7 @@ const HIZ_MIN_LEVEL: u32 = 2u;
 /// be skipped. Limiting cells to half the distance traveled avoids that.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_finest_level(traveled_px: f32) -> u32 {
-    return min(HIZ_MIN_LEVEL, u32(max(floor(log2(max(traveled_px, 1.0))) - 1.0, 0.0)));
+    return select(select(0u, 1u, traveled_px >= 4.0), HIZ_MIN_LEVEL, traveled_px >= 8.0);
 }
 
 /// Walks the depth pyramid from `t` to the first cell of the finest level where
@@ -718,6 +718,15 @@ fn hiz_trace(
     let min_step_t = 0.01 / max(abs(delta_px.x), abs(delta_px.y));
     let ray_len_px = length(delta_px);
 
+    // Work out what stays the same along the ray only once.
+    let is_moving = delta_px != vec2(0.0);
+    let t_per_px = select(vec2(0.0), 1.0 / delta_px, is_moving);
+    // The ray never leaves a cell along an axis it doesn't move on.
+    let never = select(vec2(3.4e38), vec2(0.0), is_moving);
+    let far_side = vec2<i32>(step(vec2(0.0), delta_px));
+    let nudge_px = dir_sign * 0.01;
+    let last_px = screen_px - 1.0;
+
     var level = min(hiz_finest_level(ray_len_px * *t), max_level);
     while (*steps_left > 0u && *t < 1.0) {
         *steps_left -= 1u;
@@ -725,11 +734,12 @@ fn hiz_trace(
         let p_px = start_px + delta_px * *t;
         let enter_z = start_z + delta_z * *t;
 
-        let cell_size = f32(1u << level);
-        let cell = hiz_cell(p_px, dir_sign, cell_size, screen_px);
+        let cell = vec2<i32>(clamp(p_px + nudge_px, vec2(0.0), last_px)) >> vec2(level);
         let cell_depth = hiz_cell_depth(cell, level);
 
-        let exit_t = clamp(hiz_cell_exit_t(start_px, delta_px, cell, cell_size), *t, 1.0);
+        let boundary = vec2<f32>((cell + far_side) << vec2(level));
+        let exit_ts = (boundary - start_px) * t_per_px + never;
+        let exit_t = clamp(min(exit_ts.x, exit_ts.y), *t, 1.0);
         let exit_z = start_z + delta_z * exit_t;
 
         if (min(enter_z, exit_z) >= cell_depth) {
