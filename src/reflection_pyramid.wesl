@@ -202,9 +202,9 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
                 let residuals = source.depths[row] - furthest_depth - candidate.x * x_offsets - candidate.y * y_offsets[row];
                 score += dot(source.coverages[row], saturate(2.0 - abs(residuals) / tolerance));
             }
-            // Between equal ones, prefer the flattest, which rejects the most. Otherwise,
-            // reflections near edges flash for single frames in motion.
-            score -= 1e-3 * coverage * length(candidate) / max(abs(furthest_depth), 1e-6);
+            // Prefer flat ones. A steep one can connect two surfaces, which darkens the
+            // reflections on floors next to objects.
+            score -= coverage * length(candidate) / max(abs(furthest_depth), 1e-6);
             if (score > best_score) {
                 best_score = score;
                 gradient = candidate;
@@ -214,9 +214,20 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
 
     let tolerance = max(max(length(gradient), SSR_DEPTH_PRECISION * abs(furthest_depth)), 1e-10);
     var weights: mat4x4<f32>;
+    var furthest_coverage = 0.0;
+    var total_coverage = 0.0;
     for (var row = 0; row < 4; row += 1) {
         let in_front = source.depths[row] - furthest_depth - gradient.x * x_offsets - gradient.y * y_offsets[row];
         weights[row] = select(vec4(1.0), saturate(2.0 - in_front / tolerance), found_pair);
+        let coverages = TENT_WEIGHTS * TENT_WEIGHTS[row] * source.coverages[row];
+        furthest_coverage += dot(coverages, weights[row]);
+        total_coverage += dot(coverages, vec4(1.0));
+    }
+
+    // Keeping only a few texels makes reflections flash for single frames in motion.
+    let part = saturate(2.0 * furthest_coverage / max(total_coverage, 1e-6));
+    for (var row = 0; row < 4; row += 1) {
+        weights[row] = mix(vec4(1.0), weights[row], part);
     }
     return weights;
 }
