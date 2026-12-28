@@ -23,19 +23,14 @@ import bevy_pbr::render::view_transformations::{
     position_world_to_ndc,
 };
 
-/// Whether the view's projection is orthographic rather than perspective.
 fn is_orthographic() -> bool {
     return view.clip_from_view[3].w == 1.0;
 }
 
-/// Converts NDC depth to a depth that's linear in view space, for the ray
-/// march.
-///
-/// In perspective views, this is the distance divided by the near plane's.
-/// Orthographic depth is already linear, so this only reverses it. It starts at
-/// 1, not 0, so that the march's relative bias also works at the near plane.
+/// Like `-depth_ndc_to_view_z`, up to a scale and offset.
 fn ndc_to_march_depth(ndc_depth: f32) -> f32 {
     if (is_orthographic()) {
+        // Starts at 1, not 0, so that the march's relative bias also works at the near plane.
         return 2.0 - ndc_depth;
     }
     // Keep the background's depth finite: Metal's fast math assumes that there
@@ -43,7 +38,6 @@ fn ndc_to_march_depth(ndc_depth: f32) -> f32 {
     return 1.0 / max(ndc_depth, 1e-20);
 }
 
-/// How much `ndc_to_march_depth` grows per world unit away from the camera.
 fn march_depth_per_unit() -> f32 {
     if (is_orthographic()) {
         return view.clip_from_view[2][2];
@@ -623,23 +617,12 @@ fn depth_ray_march_march_linear_impl(
     return res;
 }
 
-// Hierarchical (Hi-Z) empty space skipping
-//
-// This walks the ray through a mip chain of nearest depths (see
-// `depth_pyramid.wesl`). If the ray stays in front of a cell's nearest depth,
-// it skips the cell and moves up a level; otherwise it moves down one. At the
-// finest level, the linear march tests a short segment. If the ray doesn't go
-// behind the depth buffer there, the traversal continues.
-//
 // Clip-space depth is affine in screen space along a ray, so the ray can be
 // parameterized by the same `t` in pixels and in reversed-Z depth.
 
-/// Nearest depth (largest reversed-Z value) of each block of pixels. Level 0 is
-/// the depth buffer itself, so mip 0 is level 1.
 @if(DEPTH_PYRAMID_RAYMARCH)
 @group(2) @binding(5) var depth_pyramid: texture_2d<f32>;
 
-/// Returns the nearest depth in a cell.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_cell_depth(cell: vec2<i32>, level: u32) -> f32 {
     if (level == 0u) {
@@ -648,59 +631,22 @@ fn hiz_cell_depth(cell: vec2<i32>, level: u32) -> f32 {
     return textureLoad(depth_pyramid, cell, i32(level) - 1).r;
 }
 
-/// Returns the cell of the given level that contains `p_px`, a position in
-/// full-resolution pixels.
-///
-/// The position is nudged in the direction of travel, so that a ray sitting
-/// exactly on a cell boundary is considered to be in the cell it's heading
-/// into.
-@if(DEPTH_PYRAMID_RAYMARCH)
-fn hiz_cell(p_px: vec2<f32>, dir_sign: vec2<f32>, cell_size: f32, screen_px: vec2<f32>) -> vec2<i32> {
-    let nudged_px = clamp(p_px + dir_sign * 0.01, vec2(0.0), screen_px - 1.0);
-    return vec2<i32>(nudged_px / cell_size);
-}
+/// Pushes a ray on a cell's boundary into the next cell.
+const HIZ_NUDGE_PX: f32 = 0.01;
 
-/// Returns the `t` at which the ray leaves the given cell.
-@if(DEPTH_PYRAMID_RAYMARCH)
-fn hiz_cell_exit_t(
-    start_px: vec2<f32>,
-    delta_px: vec2<f32>,
-    cell: vec2<i32>,
-    cell_size: f32,
-) -> f32 {
-    let boundary = (vec2<f32>(cell) + step(vec2(0.0), delta_px)) * cell_size;
-
-    var exit_t = 3.4e38;
-    if (delta_px.x != 0.0) {
-        exit_t = min(exit_t, (boundary.x - start_px.x) / delta_px.x);
-    }
-    if (delta_px.y != 0.0) {
-        exit_t = min(exit_t, (boundary.y - start_px.y) / delta_px.y);
-    }
-    return exit_t;
-}
-
-/// The finest pyramid level the traversal descends to. Stopping above full
-/// resolution keeps rays that graze a surface from crawling along it one pixel
-/// at a time; the linear march resolves hits within the cell instead.
+/// At full resolution, rays that graze a surface would crawl along it one pixel at a
+/// time.
 const HIZ_MIN_LEVEL: u32 = 2u;
 
-/// Returns the finest level the traversal descends to, `traveled_px` pixels
-/// along the ray.
-///
-/// Cells near the start contain the surface the ray leaves, so they could never
-/// be skipped. Limiting cells to half the distance traveled avoids that.
+/// Larger cells near the start would contain the surface that the ray leaves, so they could
+/// never be skipped.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_finest_level(traveled_px: f32) -> u32 {
     return select(select(0u, 1u, traveled_px >= 4.0), HIZ_MIN_LEVEL, traveled_px >= 8.0);
 }
 
-/// Walks the depth pyramid from `t` to the first cell of the finest level where
-/// the ray may pass behind the depth buffer.
-///
-/// Returns true and writes that position to `t` if one is found. Otherwise,
-/// returns false and leaves `t` at the furthest point reached. Decrements
-/// `steps_left` once per step.
+/// Returns false if there is no cell where the ray may pass behind the depth buffer, or if
+/// it runs out of steps.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_trace(
     start_px: vec2<f32>,
@@ -712,19 +658,14 @@ fn hiz_trace(
     steps_left: ptr<function, u32>,
 ) -> bool {
     let max_level = textureNumLevels(depth_pyramid);
-    let dir_sign = sign(delta_px);
-    // Enough `t` to move a hundredth of a pixel, so that the ray always makes
-    // progress, even with rounding error at cell boundaries.
-    let min_step_t = 0.01 / max(abs(delta_px.x), abs(delta_px.y));
+    let min_step_t = HIZ_NUDGE_PX / max(abs(delta_px.x), abs(delta_px.y));
     let ray_len_px = length(delta_px);
 
-    // Work out what stays the same along the ray only once.
     let is_moving = delta_px != vec2(0.0);
     let t_per_px = select(vec2(0.0), 1.0 / delta_px, is_moving);
-    // The ray never leaves a cell along an axis it doesn't move on.
     let never = select(vec2(3.4e38), vec2(0.0), is_moving);
     let far_side = vec2<i32>(step(vec2(0.0), delta_px));
-    let nudge_px = dir_sign * 0.01;
+    let nudge_px = sign(delta_px) * HIZ_NUDGE_PX;
     let last_px = screen_px - 1.0;
 
     var level = min(hiz_finest_level(ray_len_px * *t), max_level);
@@ -743,15 +684,11 @@ fn hiz_trace(
         let exit_z = start_z + delta_z * exit_t;
 
         if (min(enter_z, exit_z) >= cell_depth) {
-            // The ray stays in front of everything in this cell. Skip it, and
-            // take bigger steps from now on.
             *t = exit_t + min_step_t;
             level = min(level + 1u, max_level);
             continue;
         }
 
-        // The ray may pass behind something in this cell. It can't before it
-        // reaches the cell's nearest depth, so advance to that point.
         if (enter_z >= cell_depth) {
             *t = mix(*t, exit_t, (enter_z - cell_depth) / (enter_z - exit_z));
         }
@@ -766,17 +703,9 @@ fn hiz_trace(
     return false;
 }
 
-/// The maximum number of candidate cells checked with the linear march, after
-/// which the linear march covers the rest of the ray.
+/// Checking more cells didn't find more hits.
 const HIZ_MAX_CANDIDATES: u32 = 4u;
 
-/// Traces the ray through the depth pyramid, and checks each cell where it may
-/// pass behind the depth buffer with the linear march.
-///
-/// The linear march does all hit testing and refinement, just as without the
-/// pyramid; the pyramid only decides which parts of the ray it covers. If the
-/// traversal runs out of steps or candidates, the linear march covers the rest
-/// of the ray, so no hits are lost.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarchResult {
     let ray_start_cs = (*raymarch).ray_start_cs;
@@ -789,25 +718,18 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
     let delta_px = (ray_end_uv - ray_start_uv) * screen_px;
     let one_texel_t = 1.0 / max(max(abs(delta_px.x), abs(delta_px.y)), 1.0);
 
-    // Start past the pixel the ray begins in, so that it doesn't stop on the
-    // surface it's reflecting off.
-    let dir_sign = sign(delta_px);
-    let start_cell = hiz_cell(start_px, dir_sign, 1.0, screen_px);
-    var t = hiz_cell_exit_t(start_px, delta_px, start_cell, 1.0);
+    var t = one_texel_t;
     var steps_left = (*raymarch).depth_pyramid_max_steps;
     let delta_z = ray_end_cs.z - ray_start_cs.z;
 
     for (var candidate = 0u; candidate <= HIZ_MAX_CANDIDATES; candidate += 1u) {
         let found = hiz_trace(start_px, delta_px, screen_px, ray_start_cs.z, delta_z, &t, &steps_left);
         if (!found && t >= 1.0) {
-            // The rest of the ray stays in front of the depth buffer.
             return DepthRayMarchResult(false, 1.0, ray_end_uv, 0.0, 0.0);
         }
 
-        // Test two cells of the finest level, starting a texel early because the
-        // linear march samples filtered depth.
+        // Start a texel early, because the linear march samples filtered depth.
         let segment_start_t = clamp(t - one_texel_t, 0.0, 1.0);
-        // Out of steps or candidates: march the rest of the ray.
         var segment_end_t = 1.0;
         if (found && candidate < HIZ_MAX_CANDIDATES) {
             let level = hiz_finest_level(length(delta_px) * t);
@@ -818,7 +740,7 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
         segment.ray_start_cs = mix(ray_start_cs, ray_end_cs, segment_start_t);
         segment.ray_end_cs = mix(ray_start_cs, ray_end_cs, segment_end_t);
         if (segment_end_t < 1.0) {
-            // This segment is at most 9 texels long, so march it in only 2 steps.
+            // This segment is at most 9 texels long.
             segment.linear_steps = 2u;
             // 2 bisection steps leave about a texel, where the secant method is
             // accurate.
@@ -830,8 +752,7 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
         var crossed = false;
         var res = depth_ray_march_march_linear_impl(&segment, &crossed);
         res.hit_t = mix(segment_start_t, segment_end_t, res.hit_t);
-        // Without `march_behind_surfaces`, the linear march ends the ray where
-        // it first goes behind the depth buffer, hit or not. Do the same.
+        // The rest of the ray is behind something, where continuing only added false hits.
         let stopped = crossed && !(*raymarch).march_behind_surfaces;
         if (res.hit || stopped || segment_end_t >= 1.0) {
             return res;

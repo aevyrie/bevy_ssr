@@ -229,8 +229,7 @@ pub enum ScreenSpaceReflectionsResolution {
 }
 
 impl ScreenSpaceReflectionsResolution {
-    /// The width and height, in pixels, of the block that each ray covers.
-    fn scale(self) -> u32 {
+    fn block_size(self) -> u32 {
         match self {
             Self::Full => 1,
             Self::Half => 2,
@@ -259,16 +258,12 @@ pub struct ScreenSpaceReflectionsUniform {
     use_secant: u32,
     /// Zero if the depth pyramid is disabled.
     depth_pyramid_max_steps: u32,
-    /// [`ScreenSpaceReflectionsResolution::scale`].
-    resolution_scale: u32,
-    /// Whether [`ScreenSpaceReflections::mode`] is
-    /// [`ScreenSpaceReflectionsMode::Approximate`], converted to a `u32`.
+    trace_block_size: u32,
     approximate: u32,
 }
 
-/// The maximum number of steps each ray takes through the depth pyramid. A ray
-/// that runs out is finished by the linear march, so this only limits how much
-/// of the ray the pyramid skips.
+/// With half as many, rays that ran alongside an object ran out, and the linear march then
+/// stepped over its edges.
 const DEPTH_PYRAMID_SKIP_STEPS: u32 = 48;
 
 impl Plugin for ScreenSpaceReflectionsPlugin {
@@ -294,10 +289,10 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
             return;
         };
         let device = render_app.world().resource::<RenderDevice>();
-        if device.limits().max_storage_textures_per_shader_stage < 2 {
+        if device.limits().max_storage_textures_per_shader_stage < 4 {
             warn!(
                 "ScreenSpaceReflectionsPlugin not loaded. GPU lacks support: \
-                Limits::max_storage_textures_per_shader_stage is less than 2."
+                Limits::max_storage_textures_per_shader_stage is less than 4."
             );
             return;
         }
@@ -332,8 +327,6 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
             .add_systems(
                 Core3d,
                 screen_space_reflections
-                    // Run after the forward pass, so that reflections include
-                    // what it draws.
                     .after(main_opaque_pass_3d)
                     .before(main_transmissive_pass_3d)
                     .before(main_transparent_pass_3d)
@@ -417,7 +410,7 @@ impl From<ScreenSpaceReflections> for ScreenSpaceReflectionsUniform {
             } else {
                 0
             },
-            resolution_scale: settings.resolution.scale(),
+            trace_block_size: settings.resolution.block_size(),
             approximate: (settings.mode == ScreenSpaceReflectionsMode::Approximate) as u32,
         }
     }

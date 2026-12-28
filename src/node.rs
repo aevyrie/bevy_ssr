@@ -1,5 +1,3 @@
-//! Renders screen-space reflections.
-
 use bevy::{
     ecs::system::Res,
     pbr::{Bluenoise, MeshViewBindGroup},
@@ -74,9 +72,8 @@ pub fn screen_space_reflections(
     ) = view.into_inner();
     let timestamps = timestamps.as_deref();
 
-    // Check that everything is ready before calling `post_process_write`, which
-    // swaps the view's textures. Returning after that would leave the view with
-    // a texture that nothing was drawn to.
+    // Returning after `post_process_write` would leave the view with a texture that nothing
+    // was drawn to.
     let Some(settings) = ssr_settings_buffer.binding() else {
         return;
     };
@@ -128,7 +125,6 @@ pub fn screen_space_reflections(
         pass.run(&mut ctx, timestamps);
     }
 
-    // Set up a standard pair of postprocessing textures.
     let postprocess = view_target.post_process_write();
 
     let stbn_view = stbn_texture.texture.create_view(&TextureViewDescriptor {
@@ -150,9 +146,8 @@ pub fn screen_space_reflections(
         depth_pyramid: depth_pyramid.map_or(&fallback_image.d2.texture_view, |depth_pyramid| {
             &depth_pyramid.pyramid.all_mips
         }),
-        // An alpha of 0 marks the history as invalid.
         history: history.map_or(zero_view, |history| &history.view),
-        zero: zero_view,
+        placeholder: zero_view,
     };
 
     match &passes {
@@ -161,7 +156,6 @@ pub fn screen_space_reflections(
             view.trace(&mut ctx, trace, &[&trace.texture.default_view]);
         }
         SsrPasses::Approximate { trace, blur } => {
-            // Also write mip level 0 of the reflection and distance pyramids.
             let targets = [
                 &trace.texture.default_view,
                 &blur.textures.reflection.mip_views[0],
@@ -180,22 +174,17 @@ pub fn screen_space_reflections(
     );
 }
 
-/// The passes that a view needs besides the depth pyramid and the composite
-/// pass, all ready to run.
 enum SsrPasses<'a> {
-    /// The composite pass traces the rays itself.
     Composite,
-    /// [`ScreenSpaceReflectionsMode::Stochastic`](crate::ScreenSpaceReflectionsMode::Stochastic)
-    /// at reduced resolution.
-    Stochastic { trace: TracePass<'a> },
-    /// [`ScreenSpaceReflectionsMode::Approximate`](crate::ScreenSpaceReflectionsMode::Approximate).
+    Stochastic {
+        trace: TracePass<'a>,
+    },
     Approximate {
         trace: TracePass<'a>,
         blur: BlurPasses<'a>,
     },
 }
 
-/// Builds the depth pyramid.
 struct DepthPyramidPass<'a> {
     depth_pyramid: &'a ViewScreenSpaceReflectionsDepthPyramid,
     first_pipeline: &'a ComputePipeline,
@@ -203,7 +192,6 @@ struct DepthPyramidPass<'a> {
 }
 
 impl<'a> DepthPyramidPass<'a> {
-    /// Returns `None` if the pipelines aren't ready.
     fn new(
         depth_pyramid: &'a ViewScreenSpaceReflectionsDepthPyramid,
         pipeline_cache: &'a PipelineCache,
@@ -225,22 +213,20 @@ impl<'a> DepthPyramidPass<'a> {
             let [first, downsample] = bind_groups;
             pass.set_pipeline(self.first_pipeline);
             pass.set_bind_group(0, first, &[]);
-            dispatch(pass, pyramid.mip_sizes[0]);
+            dispatch_8x8(pass, pyramid.mip_sizes[0]);
             pass.set_pipeline(self.downsample_pipeline);
             pass.set_bind_group(0, downsample, &[]);
-            dispatch(pass, pyramid.mip_sizes[4]);
+            dispatch_8x8(pass, pyramid.mip_sizes[4]);
         });
     }
 }
 
-/// Traces the rays to a texture.
 struct TracePass<'a> {
     texture: &'a ViewScreenSpaceReflectionsTraceTexture,
     pipeline: &'a RenderPipeline,
 }
 
 impl<'a> TracePass<'a> {
-    /// Returns `None` if the pipeline isn't ready.
     fn new(
         texture: &'a ViewScreenSpaceReflectionsTraceTexture,
         pipeline_id: &ScreenSpaceReflectionsTracePipelineId,
@@ -253,14 +239,10 @@ impl<'a> TracePass<'a> {
     }
 }
 
-/// Blurs the traced reflections, in approximate mode.
 struct BlurPasses<'a> {
     textures: &'a ViewScreenSpaceReflectionsBlurTextures,
-    /// Builds mip level 1 of the pyramids, and finds the maximum reach per tile.
     first_pyramid_pipeline: &'a ComputePipeline,
-    /// Builds the other mip levels.
     pyramid_pipeline: &'a ComputePipeline,
-    /// One for each of the `tile_bind_groups`.
     tile_pipelines: [&'a ComputePipeline; 2],
     far_pipeline: &'a RenderPipeline,
     wide_pipeline: &'a RenderPipeline,
@@ -268,7 +250,6 @@ struct BlurPasses<'a> {
 }
 
 impl<'a> BlurPasses<'a> {
-    /// Returns `None` if the pipelines aren't ready.
     fn new(
         textures: &'a ViewScreenSpaceReflectionsBlurTextures,
         pipeline_ids: &ScreenSpaceReflectionsBlurPipelineIds,
@@ -292,8 +273,6 @@ impl<'a> BlurPasses<'a> {
         })
     }
 
-    /// Builds the rest of the reflection and distance pyramids, and computes how
-    /// far the blur reaches into each tile.
     fn build_pyramids(&self, ctx: &mut RenderContext, timestamps: Option<&SsrTimestamps>) {
         let textures = self.textures;
         run_compute_pass(ctx, timestamps, "ssr_reflection_pyramid", |pass| {
@@ -304,7 +283,6 @@ impl<'a> BlurPasses<'a> {
                 .enumerate()
             {
                 if index == 0 {
-                    // Each workgroup covers a tile.
                     pass.set_pipeline(self.first_pyramid_pipeline);
                     pass.set_bind_group(0, bind_group, &[]);
                     pass.dispatch_workgroups(
@@ -315,20 +293,19 @@ impl<'a> BlurPasses<'a> {
                 } else {
                     pass.set_pipeline(self.pyramid_pipeline);
                     pass.set_bind_group(0, bind_group, &[]);
-                    dispatch(pass, size);
+                    dispatch_8x8(pass, size);
                 }
             }
             for (pipeline, bind_group) in self.tile_pipelines.iter().zip(&textures.tile_bind_groups)
             {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
-                dispatch(pass, textures.tile_count);
+                dispatch_8x8(pass, textures.tile_count);
             }
         });
     }
 }
 
-/// What the fullscreen passes of a view share.
 struct SsrView<'a> {
     pipeline_cache: &'a PipelineCache,
     ssr_pipeline: &'a ScreenSpaceReflectionsPipeline,
@@ -336,14 +313,12 @@ struct SsrView<'a> {
     view_bind_group: &'a MeshViewBindGroup,
     settings: BindingResource<'a>,
     settings_offset: u32,
-    /// The key of the composite pipeline.
     key: ScreenSpaceReflectionsPipelineKey,
     color: &'a TextureView,
     stbn: &'a TextureView,
     depth_pyramid: &'a TextureView,
     history: &'a TextureView,
-    /// Bound in place of textures that a pass doesn't read.
-    zero: &'a TextureView,
+    placeholder: &'a TextureView,
 }
 
 impl SsrView<'_> {
@@ -358,17 +333,14 @@ impl SsrView<'_> {
         );
     }
 
-    /// Blurs the reflections at the trace resolution.
     fn blur(&self, ctx: &mut RenderContext, trace: &TracePass, blur: &BlurPasses) {
-        // Blur the wider mip levels at lower resolutions first. Each pass interpolates
-        // the output of the one before it.
         let [far_hit, far_width] = &blur.textures.blur_far;
         self.draw(
             ctx,
             "ssr_blur_far",
             ScreenSpaceReflectionsPass::BlurFar,
             blur.far_pipeline,
-            &self.blur_entries(trace, blur, [self.zero, self.zero]),
+            &self.blur_entries(trace, blur, [self.placeholder, self.placeholder]),
             &[far_hit, far_width],
         );
         let [wide_hit, wide_width] = &blur.textures.blur_wide;
@@ -414,7 +386,6 @@ impl SsrView<'_> {
         );
     }
 
-    /// The entries for [`SsrBindings::Trace`].
     fn trace_entries(&self) -> DynamicBindGroupEntries<'_> {
         let entries = DynamicBindGroupEntries::new_with_indices((
             (0, self.color),
@@ -428,29 +399,24 @@ impl SsrView<'_> {
         self.with_history(entries)
     }
 
-    /// The entries for [`SsrBindings::Blur`], given the output of the previous
-    /// blur pass, if any.
     fn blur_entries<'a>(
         &'a self,
         trace: &TracePass<'a>,
         blur: &BlurPasses<'a>,
         [wide_hit, wide_width]: [&'a TextureView; 2],
-    ) -> BindGroupEntries<'a, 10> {
+    ) -> BindGroupEntries<'a, 8> {
         BindGroupEntries::with_indices((
             (1, &self.ssr_pipeline.color_sampler),
-            (2, &self.ssr_pipeline.depth_linear_sampler),
-            (3, &self.ssr_pipeline.depth_nearest_sampler),
             (6, &trace.texture.default_view),
             (7, &blur.textures.reflection.all_mips),
             (8, &blur.textures.distance.all_mips),
             (9, self.settings.clone()),
-            (10, &blur.textures.tile_reach),
+            (10, &blur.textures.tile_reach_squared),
             (12, wide_hit),
             (13, wide_width),
         ))
     }
 
-    /// The entries for [`SsrBindings::CompositeApproximate`].
     fn composite_approximate_entries<'a>(
         &'a self,
         trace: &TracePass<'a>,
@@ -473,7 +439,6 @@ impl SsrView<'_> {
         self.with_history(entries)
     }
 
-    /// The entries for [`SsrBindings::CompositeStochastic`].
     fn composite_stochastic_entries<'a>(
         &'a self,
         trace: &TracePass<'a>,
@@ -481,27 +446,23 @@ impl SsrView<'_> {
         DynamicBindGroupEntries::new_with_indices((
             (0, self.color),
             (1, &self.ssr_pipeline.color_sampler),
-            (2, &self.ssr_pipeline.depth_linear_sampler),
-            (3, &self.ssr_pipeline.depth_nearest_sampler),
             (4, self.stbn),
             (6, &trace.texture.default_view),
             (9, self.settings.clone()),
         ))
     }
 
-    /// Adds the history, if the view's pipelines sample it.
     fn with_history<'a>(
         &'a self,
         entries: DynamicBindGroupEntries<'a>,
     ) -> DynamicBindGroupEntries<'a> {
-        if self.key.history {
+        if self.key.sample_history {
             entries.extend_with_indices(((14, self.history),))
         } else {
             entries
         }
     }
 
-    /// Draws a fullscreen pass.
     fn draw(
         &self,
         ctx: &mut RenderContext,
@@ -557,7 +518,6 @@ impl SsrView<'_> {
     }
 }
 
-/// Runs a compute pass, which `record` sets the commands of.
 fn run_compute_pass(
     ctx: &mut RenderContext,
     timestamps: Option<&SsrTimestamps>,
@@ -579,7 +539,6 @@ fn run_compute_pass(
     pass_span.end(&mut pass);
 }
 
-/// Dispatches a shader whose workgroups cover 8x8 texels, over a texture.
-fn dispatch(pass: &mut ComputePass, size: Extent3d) {
+fn dispatch_8x8(pass: &mut ComputePass, size: Extent3d) {
     pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
 }

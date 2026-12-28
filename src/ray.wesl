@@ -1,8 +1,4 @@
-//! Samples and marches reflection rays, and finds where they hit in the previous
-//! frame.
-//!
-//! This is apart from `trace.wesl` because the composite pass uses it too, and
-//! can't import a file with another entry point.
+//! Samples and marches reflection rays, for the trace and composite passes.
 
 import bevy_pbr::{
     render::{
@@ -40,14 +36,10 @@ import package::raymarch::{
     ndc_to_depth_uv,
 };
 
-/// The previous frame after temporal antialiasing, at half resolution.
+/// Alpha is 0 where there's no history, or nothing was drawn.
 @group(2) @binding(14) var ssr_history_texture: texture_2d<f32>;
 
-/// Where the surface visible at `hit_uv` was in the previous frame, in texels of
-/// `ssr_history_texture`.
-///
-/// The history isn't jittered, so this removes the current frame's jitter before
-/// applying the motion vector.
+/// The history isn't jittered, so this removes the current frame's jitter.
 fn ssr_history_position(hit_uv: vec2<f32>) -> vec2<f32> {
     let size = vec2<f32>(textureDimensions(depth_prepass_texture));
     let texel = ssr_uv_to_depth_texel(hit_uv);
@@ -62,20 +54,13 @@ fn ssr_history_position(hit_uv: vec2<f32>) -> vec2<f32> {
     return ssr_clamp_history_position(0.5 * position);
 }
 
-/// Keeps a position in the history half a texel inside the viewport, so that
-/// bilinear filtering doesn't blend in another view.
-///
-/// Where the history is off screen, this uses its edge instead of the current
-/// frame. That has no reflections yet, so it's darker, and switching between the
-/// two would flicker.
+/// The current frame has no reflections yet, so switching to it off screen would flicker.
 fn ssr_clamp_history_position(position: vec2<f32>) -> vec2<f32> {
     let first = 0.5 * view.main_pass_viewport.xy + 0.5;
     let last = max(0.5 * (view.main_pass_viewport.xy + view.main_pass_viewport.zw) - 0.5, first);
     return clamp(position, first, last);
 }
 
-/// Samples the previous frame at the surface visible at `hit_uv` in this one.
-/// Alpha is 1, or 0 if there is no history.
 fn ssr_history(hit_uv: vec2<f32>) -> vec4<f32> {
     let uv = ssr_history_position(hit_uv) / vec2<f32>(textureDimensions(ssr_history_texture));
     return textureSampleLevel(ssr_history_texture, color_sampler, uv, 0.0);
@@ -113,26 +98,20 @@ fn sample_specular_brdf(wo: vec3<f32>, roughness: f32, F0: vec3<f32>, urand: vec
     return brdf_sample;
 }
 
-/// A reflection ray sampled from a surface's BRDF.
 struct SsrRay {
-    /// The direction, in world space.
     R: vec3<f32>,
-    /// The BRDF over the PDF of the direction.
     value_over_pdf: vec3<f32>,
-    /// The PDF of the direction, or zero for a mirror reflection.
+    /// Zero for a mirror reflection.
     pdf: f32,
-    /// Jitter for the first step of the raymarch.
     jitter: f32,
 }
 
-/// Samples a reflection ray from the BRDF of the given surface.
 fn ssr_sample_ray(pbr_input: pbr_types::PbrInput, pixel: vec2<f32>) -> SsrRay {
     let N = pbr_input.N;
     let V = pbr_input.V;
     let F0 = pbr_functions::calculate_F0(pbr_input.material.base_color.rgb, pbr_input.material.metallic, pbr_input.material.reflectance);
 
     var is_mirror = ssr_is_mirror(pbr_input.material.perceptual_roughness);
-    // Approximate mode blurs mirror reflections afterwards; see `blur.wesl`.
     @if(SSR_APPROXIMATE) { is_mirror = true; }
     if (is_mirror) {
         let NdotV = max(dot(N, V), 1e-4);
@@ -170,22 +149,11 @@ fn ssr_sample_ray(pbr_input: pbr_types::PbrInput, pixel: vec2<f32>) -> SsrRay {
     return SsrRay(tangent_to_world * brdf_sample.wi, brdf_sample.value_over_pdf, pdf, raymarch_jitter);
 }
 
-/// Marches a reflection ray through the depth buffer.
-fn ssr_raymarch(R_world: vec3<f32>, P_world: vec3<f32>, jitter: f32) -> DepthRayMarchResult {
-    var raymarch = ssr_raymarch_setup(R_world, P_world, jitter);
-    return depth_ray_march_march(&raymarch);
-}
-
-/// Like [`ssr_raymarch`], but ignores hits on the surface the ray started from,
-/// whose normal is `N_world`.
+/// Next to a silhouette, bilinear depth blends in the nearer object, and rays can hit
+/// the texel they start in.
 ///
-/// Depth is constant within a texel, so a ray moving away from the camera can
-/// fall behind its own starting texel. Bilinear depth normally prevents this,
-/// but not next to a silhouette, where it blends in the nearer object.
-///
-/// The ray ends at `max_distance`, in world units, or at the edge of the view if
-/// that's 0.
-fn ssr_raymarch_skip_self(
+/// A `max_distance` of 0 is unlimited.
+fn ssr_raymarch(
     R_world: vec3<f32>,
     P_world: vec3<f32>,
     N_world: vec3<f32>,
@@ -205,30 +173,27 @@ fn ssr_raymarch_skip_self(
         }
     }
     var result = depth_ray_march_march(&raymarch);
-    if (result.hit && ssr_hit_own_surface(result.hit_uv, R_world, P_world, N_world)) {
+    if (result.hit && ssr_is_self_intersection(result.hit_uv, R_world, P_world, N_world)) {
+        // Counting this as a miss would show the environment map along the edges of objects.
         let delta_cs = raymarch.ray_end_cs - raymarch.ray_start_cs;
         let delta_px = abs(delta_cs.xy) * 0.5 * view.main_pass_viewport.zw;
         let one_texel_t = 1.0 / max(max(delta_px.x, delta_px.y), 1.0);
         raymarch.ray_start_cs += delta_cs * min(result.hit_t + one_texel_t, 1.0);
         result = depth_ray_march_march(&raymarch);
-        if (result.hit && ssr_hit_own_surface(result.hit_uv, R_world, P_world, N_world)) {
+        if (result.hit && ssr_is_self_intersection(result.hit_uv, R_world, P_world, N_world)) {
             result.hit = false;
         }
     }
     return result;
 }
 
-/// Whether a ray hit the surface it started from.
-///
-/// The height of a real hit above the surface's plane is close to the ray's own
-/// height there; for a self-intersection it's near 0. The height is measured at
-/// the texel's center, where its depth was rasterized.
-fn ssr_hit_own_surface(hit_uv: vec2<f32>, R: vec3<f32>, P: vec3<f32>, N: vec3<f32>) -> bool {
+fn ssr_is_self_intersection(hit_uv: vec2<f32>, R: vec3<f32>, P: vec3<f32>, N: vec3<f32>) -> bool {
     let depth_size = vec2<f32>(textureDimensions(depth_prepass_texture));
     let center_uv = (vec2<f32>(ssr_uv_to_depth_texel(hit_uv)) + 0.5) / depth_size;
-    let at_hit = ssr_world_position(hit_uv) - P;
-    let at_center = ssr_world_position(center_uv) - P;
-    return dot(at_center, N) < 0.25 * length(at_hit) * dot(R, N);
+    let ray_height = distance(ssr_world_position(hit_uv), P) * dot(R, N);
+    // The depth is only exact at the texel's center.
+    let surface_height = dot(ssr_world_position(center_uv) - P, N);
+    return surface_height < 0.25 * ray_height;
 }
 
 fn ssr_raymarch_setup(R_world: vec3<f32>, P_world: vec3<f32>, jitter: f32) -> DepthRayMarch {

@@ -1,6 +1,3 @@
-//! Prepares the settings, textures and bind groups of screen-space reflections
-//! for each view.
-
 use bevy::{
     core_pipeline::prepass::ViewPrepassTextures,
     ecs::{
@@ -26,7 +23,7 @@ use bevy::{
 use crate::{
     ScreenSpaceReflectionsPipeline, ScreenSpaceReflectionsUniform,
     pipeline::{
-        SSR_REFLECTION_PYRAMID_FORMAT, SSR_TRACE_TEXTURE_FORMAT, SsrDepthPyramidPipelines,
+        SSR_BLUR_TEXTURE_FORMAT, SSR_TRACE_TEXTURE_FORMAT, SsrDepthPyramidPipelines,
         SsrReflectionPyramidPipelines, SsrTilePipelines,
     },
 };
@@ -40,85 +37,40 @@ pub struct ScreenSpaceReflectionsBuffer(pub DynamicUniformBuffer<ScreenSpaceRefl
 #[derive(Component, Default, Deref, DerefMut)]
 pub struct ViewScreenSpaceReflectionsUniformOffset(pub(crate) u32);
 
-/// The output of the trace pass, for views that trace at reduced resolution or
-/// in [`ScreenSpaceReflectionsMode::Approximate`].
-///
-/// [`ScreenSpaceReflectionsMode::Approximate`]: crate::ScreenSpaceReflectionsMode::Approximate
 #[derive(Component, Deref, DerefMut)]
 pub struct ViewScreenSpaceReflectionsTraceTexture(pub CachedTexture);
 
-/// The hierarchical depth buffer that screen space reflections are traced
-/// through, for a view with [`ScreenSpaceReflections::use_depth_pyramid`]
-/// enabled.
-///
-/// Each texel holds the nearest depth (the largest value, as Bevy uses reversed
-/// Z) of the full-resolution pixels it covers. Mip 0 is at half resolution,
-/// since rays read the depth prepass itself at full resolution.
-///
-/// This isn't Bevy's `ViewDepthPyramid`. That one is for occlusion culling: it
-/// holds the furthest depths, is only built for views with occlusion culling,
-/// and rounds its size down to a power of two.
-///
-/// [`ScreenSpaceReflections::use_depth_pyramid`]: crate::ScreenSpaceReflections::use_depth_pyramid
+/// `ViewDepthPyramid` can't be used here, because it holds the furthest depths, and rounds
+/// its size down to a power of two.
 #[derive(Component)]
 pub struct ViewScreenSpaceReflectionsDepthPyramid {
     pub(crate) pyramid: SsrPyramid,
-    /// The bind groups that build the first 4 mip levels from the depth prepass,
-    /// and the other 4 from the last of those.
     pub(crate) bind_groups: [BindGroup; 2],
 }
 
-/// The textures that [`ScreenSpaceReflectionsMode::Approximate`] blurs
-/// reflections with, for a view.
-///
-/// The trace pass writes mip level 0 of the reflection and distance pyramids,
-/// at the trace resolution. Each further mip level is a downsampled blur of the
-/// previous one.
-///
-/// [`ScreenSpaceReflectionsMode::Approximate`]: crate::ScreenSpaceReflectionsMode::Approximate
 #[derive(Component)]
 pub struct ViewScreenSpaceReflectionsBlurTextures {
-    /// The hit color, premultiplied by the hit fraction, with that fraction in
-    /// alpha.
+    /// See `reflection_pyramid.wesl` for the channels.
     pub(crate) reflection: SsrPyramid,
-    /// The distance to the contact point of the hit object (R), the fraction of
-    /// rays traced (G), the log2 of the blur width (B) and the surface depth
-    /// (A). See `reflection_pyramid.wesl` for how each is premultiplied.
     pub(crate) distance: SsrPyramid,
-    /// One bind group per mip level after the first, which downsamples the
-    /// previous one. The first of them also computes the maximum reach per tile.
     pub(crate) bind_groups: Vec<BindGroup>,
-    /// How far the blur reaches into each tile of the trace texture, squared;
-    /// see `ssr_tiles.wesl`.
-    pub(crate) tile_reach: TextureView,
-    /// The bind groups that dilate the maximum reach per tile along rows, and then
-    /// along columns.
+    pub(crate) tile_reach_squared: TextureView,
     pub(crate) tile_bind_groups: [BindGroup; 2],
-    /// The size of the tile textures.
     pub(crate) tile_count: Extent3d,
-    /// The output of the blur pass, at the trace resolution; see
-    /// `SsrBlurOutput` in `blur.wesl`.
+    /// See `SsrBlurOutput` in `blur.wesl`.
     pub(crate) blur: [TextureView; 4],
-    /// The output of the wide blur pass, at half the trace resolution; see
-    /// `SsrBlurWideOutput` in `blur.wesl`.
+    /// See `SsrBlurWideOutput` in `blur.wesl`.
     pub(crate) blur_wide: [TextureView; 2],
-    /// The same for the far blur pass, at a quarter of the trace resolution.
     pub(crate) blur_far: [TextureView; 2],
 }
 
-/// A texture with a view of each mip level.
 pub(crate) struct SsrPyramid {
-    /// A view of every mip level.
     pub(crate) all_mips: TextureView,
-    /// A view of each mip level.
     pub(crate) mip_views: Vec<TextureView>,
-    /// The size of each mip level.
     pub(crate) mip_sizes: Vec<Extent3d>,
 }
 
 impl SsrPyramid {
-    /// Creates a pyramid with as many mip levels as its size allows, up to
-    /// `max_mip_count`.
     fn new(
         render_device: &RenderDevice,
         texture_cache: &mut TextureCache,
@@ -159,15 +111,11 @@ impl SsrPyramid {
     }
 }
 
-/// The size of a tile, in texels of the trace texture. Must match
-/// `SSR_TILE_SIZE` in `common.wesl`.
+/// In texels of the trace texture. Must match `SSR_TILE_SIZE` in `common.wesl`.
 const SSR_TILE_SIZE: u32 = 16;
 
-/// The number of mip levels in the depth pyramid. `depth_pyramid.wesl` builds 4 at a
-/// time.
 const SSR_DEPTH_PYRAMID_MIPS: u32 = 8;
 
-/// The maximum number of mip levels in the reflection and distance pyramids.
 /// Must match `SSR_MAX_PYRAMID_LEVELS` in `common.wesl`.
 const SSR_REFLECTION_PYRAMID_MIPS: u32 = 8;
 
@@ -194,10 +142,6 @@ pub fn prepare_ssr_settings(
     }
 }
 
-/// Creates the depth pyramid texture and its bind groups for each view that
-/// uses [`ScreenSpaceReflections::use_depth_pyramid`].
-///
-/// [`ScreenSpaceReflections::use_depth_pyramid`]: crate::ScreenSpaceReflections::use_depth_pyramid
 pub(crate) fn prepare_ssr_depth_pyramids(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -229,12 +173,6 @@ pub(crate) fn prepare_ssr_depth_pyramids(
             continue;
         };
 
-        // The pyramid covers the whole depth texture, which can be larger than
-        // the view's viewport. It starts at half that size, because rays read
-        // the depth texture itself at full resolution.
-        //
-        // Pad it so that every mip level is exactly half the size of the previous
-        // one.
         let depth_size = div_ceil(depth.texture.texture.size(), 1 << SSR_DEPTH_PYRAMID_MIPS);
         let padded_size = |length| length << (SSR_DEPTH_PYRAMID_MIPS - 1);
         let size = Extent3d {
@@ -277,8 +215,6 @@ pub(crate) fn prepare_ssr_depth_pyramids(
     }
 }
 
-/// Creates the trace texture, and in approximate mode the blur textures, for
-/// each view that has a separate trace pass.
 pub(crate) fn prepare_ssr_trace_textures(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -295,7 +231,7 @@ pub(crate) fn prepare_ssr_trace_textures(
     )>,
 ) {
     for (entity, ssr_uniform, prepass_textures, has_trace_texture) in &views {
-        let scale = ssr_uniform.resolution_scale;
+        let scale = ssr_uniform.trace_block_size;
         let approximate = ssr_uniform.approximate != 0;
         let depth = prepass_textures
             .filter(|_| scale > 1 || approximate)
@@ -310,8 +246,7 @@ pub(crate) fn prepare_ssr_trace_textures(
             continue;
         };
 
-        // Like the depth texture, this covers the whole render target, which
-        // can be larger than the view's viewport.
+        // The render target can be larger than the view's viewport.
         let size = div_ceil(depth.texture.texture.size(), scale);
         let texture = texture_cache.get(
             &render_device,
@@ -344,8 +279,6 @@ pub(crate) fn prepare_ssr_trace_textures(
     }
 }
 
-/// Creates the textures that approximate mode blurs a trace texture of the given
-/// size with.
 fn create_blur_textures(
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
@@ -363,7 +296,7 @@ fn create_blur_textures(
             texture_descriptor(
                 label,
                 trace_size,
-                SSR_REFLECTION_PYRAMID_FORMAT,
+                SSR_BLUR_TEXTURE_FORMAT,
                 TextureUsages::RENDER_ATTACHMENT
                     | TextureUsages::STORAGE_BINDING
                     | TextureUsages::TEXTURE_BINDING,
@@ -376,8 +309,8 @@ fn create_blur_textures(
     };
 
     let tile_count = div_ceil(trace_size, SSR_TILE_SIZE);
-    let [tile_max, tile_rows, tile_reach] = ["ssr_tile_max", "ssr_tile_rows", "ssr_tile_reach"]
-        .map(|label| {
+    let [tile_max, tile_rows, tile_reach_squared] =
+        ["ssr_tile_max", "ssr_tile_rows", "ssr_tile_reach"].map(|label| {
             create_view(
                 label,
                 tile_count,
@@ -418,20 +351,21 @@ fn create_blur_textures(
         .collect();
 
     let tile_layout = pipeline_cache.get_bind_group_layout(&tile_pipelines.layout);
-    let tile_bind_groups =
-        [(&tile_max, &tile_rows), (&tile_rows, &tile_reach)].map(|(source, destination)| {
+    let tile_bind_groups = [(&tile_max, &tile_rows), (&tile_rows, &tile_reach_squared)].map(
+        |(source, destination)| {
             render_device.create_bind_group(
                 "ssr_tile_bind_group",
                 &tile_layout,
                 &BindGroupEntries::sequential((source, destination)),
             )
-        });
+        },
+    );
 
     let mut create_blur_view = |label, size| {
         create_view(
             label,
             size,
-            SSR_REFLECTION_PYRAMID_FORMAT,
+            SSR_BLUR_TEXTURE_FORMAT,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
         )
     };
@@ -453,7 +387,7 @@ fn create_blur_textures(
         reflection,
         distance,
         bind_groups,
-        tile_reach,
+        tile_reach_squared,
         tile_bind_groups,
         tile_count,
         blur,
@@ -462,7 +396,6 @@ fn create_blur_textures(
     }
 }
 
-/// The descriptor of a 2D texture with one mip level.
 fn texture_descriptor(
     label: &'static str,
     size: Extent3d,
@@ -481,7 +414,6 @@ fn texture_descriptor(
     }
 }
 
-/// Divides the size of a 2D texture, rounding up.
 fn div_ceil(size: Extent3d, divisor: u32) -> Extent3d {
     Extent3d {
         width: size.width.div_ceil(divisor),

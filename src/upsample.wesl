@@ -29,31 +29,19 @@ import package::common::{
 };
 import package::ray::{
     ssr_history,
-    ssr_hit_own_surface,
-    ssr_raymarch_skip_self,
+    ssr_is_self_intersection,
+    ssr_raymarch,
 };
 import package::raymarch::{is_orthographic, ndc_to_depth_uv};
 
-/// Above this perceptual roughness, `ssr_upsample_stochastic` considers all of the
-/// 4x4 nearest rays rather than 4 of them.
+/// Above this, 4 rays leave blotches, but always considering all 16 costs too much.
 const SSR_REUSE_ALL_ROUGHNESS: f32 = 0.35;
 
-/// How quickly rays from other depths lose their weight: by a factor of e for each
-/// 2% of difference, relative to the distance, or to the height of an orthographic
-/// view.
+/// Relative to the distance: a weight of 1/e for each 2% of difference.
 const SSR_DEPTH_REJECTION: f32 = 50.0;
 
-/// Upsamples the reflection at a full-resolution pixel from nearby rays, for a
-/// surface that's too rough to be a mirror.
-///
-/// This considers 4 of the 4x4 nearest rays, or all 16 on rough surfaces, and
-/// rejects those from other depths. Each ray is weighted by this pixel's BRDF
-/// over the ray's PDF [1], then one is picked in proportion to its weight.
-/// Picking one instead of blending keeps the noise pixel-sized, which temporal
-/// antialiasing removes best.
-///
-/// Returns the premultiplied reflected color, before the surface's specular
-/// albedo, with the hit fraction in alpha.
+/// Weights nearby rays by this pixel's BRDF over the ray's PDF [1], and picks one.
+/// Blending them would turn the noise into blotches, which temporal antialiasing keeps.
 ///
 /// [1]: https://www.ea.com/frostbite/news/stochastic-screen-space-reflections
 fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec4<f32> {
@@ -70,20 +58,19 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
 
     var rng = ssr_noise_seed(frag_coord.xy);
 
-    // Where each candidate hit, with 1 for a hit or 0 for a miss in W.
+    // 1 in W for a hit.
     var hits: array<vec4<f32>, 16>;
-    // The weight of each candidate by depth alone, then with the BRDF too.
-    var weights: array<vec2<f32>, 16>;
-    var total_weight = vec2(0.0);
+    var depth_weights: array<f32, 16>;
+    var brdf_weights: array<f32, 16>;
+    var total_depth_weight = 0.0;
+    var total_brdf_weight = 0.0;
     var count = 0;
 
-    // Smooth surfaces take one random ray from each 2x2 quarter of the 4x4
-    // nearest. Rough surfaces scatter rays too widely for 4 to be enough, so they
-    // consider all 16.
-    let candidates = select(4, 16, perceptual_roughness > SSR_REUSE_ALL_ROUGHNESS);
+    let one_ray_per_quadrant = perceptual_roughness <= SSR_REUSE_ALL_ROUGHNESS;
+    let candidates = select(16, 4, one_ray_per_quadrant);
     for (var i = 0; i < candidates; i += 1) {
         var offset = vec2(i % 4 - 1, i / 4 - 1);
-        if (candidates == 4) {
+        if (one_ray_per_quadrant) {
             let r = u32(utils::rand_f(&rng) * 4.0);
             offset = 2 * vec2(i & 1, i >> 1u) - 1 + vec2(i32(r & 1u), i32(r >> 1u));
         }
@@ -97,7 +84,6 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
         let origin_depth = bitcast<f32>(traced.w);
         let hit = hit_distance >= 0.0;
 
-        // Where the ray went.
         let R = octahedral_decode(unpack2x16unorm(traced.x));
         var hit_world = vec3(0.0);
         if (hit) {
@@ -105,13 +91,9 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
             hit_world = origin + R * hit_distance;
         }
 
-        // Don't favor the nearest rays. Neighboring pixels would often pick the
-        // same one, and temporal antialiasing would keep the resulting blotches
-        // as detail. This doesn't blur the reflection, because each ray has its
-        // own hit point.
+        // If the nearest rays were favored, neighboring pixels would often pick the same one.
         let depth_weight = ssr_depth_weight(origin_depth, view_z);
 
-        // The direction from this pixel to where the ray went.
         let L = select(R, normalize(hit_world - P), hit);
         let NdotL = dot(N, L);
         var brdf_over_pdf = 0.0;
@@ -122,24 +104,24 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
         }
 
         hits[count] = vec4(hit_world, select(0.0, 1.0, hit));
-        weights[count] = depth_weight * vec2(1.0, brdf_over_pdf);
-        total_weight += weights[count];
+        depth_weights[count] = depth_weight;
+        brdf_weights[count] = depth_weight * brdf_over_pdf;
+        total_depth_weight += depth_weights[count];
+        total_brdf_weight += brdf_weights[count];
         count += 1;
     }
 
-    // If this pixel's BRDF can't produce any of the rays, pick by depth alone.
-    let use_brdf = total_weight.y > 0.0;
-    // Blue noise spreads the picks evenly across pixels and frames.
+    let use_brdf = total_brdf_weight > 0.0;
     var random = utils::rand_f(&rng);
     if (ssr_has_blue_noise()) {
         random = ssr_blue_noise(frag_coord.xy).w;
     }
-    random *= select(total_weight.x, total_weight.y, use_brdf);
+    random *= select(total_depth_weight, total_brdf_weight, use_brdf);
     var pick = vec4(0.0);
     var sum = 0.0;
     for (var i = 0; i < count; i += 1) {
         pick = hits[i];
-        sum += select(weights[i].x, weights[i].y, use_brdf);
+        sum += select(depth_weights[i], brdf_weights[i], use_brdf);
         if (random < sum) {
             break;
         }
@@ -150,14 +132,7 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
     return vec4(ssr_sample_color(ndc_to_depth_uv(position_world_to_ndc(pick.xyz).xy)), 1.0);
 }
 
-/// Upsamples the mirror reflection at a full-resolution pixel from nearby rays,
-/// whatever its roughness.
-///
-/// Mirror reflections aren't noisy, so this interpolates the hit distances of the
-/// 2x2 nearest rays, rejecting those from other depths.
-///
-/// Returns the premultiplied reflected color, before the surface's specular
-/// albedo, with the hit fraction in alpha.
+/// Interpolating the rays' colors instead of their hit distances would blur the reflection.
 fn ssr_upsample_mirror(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec4<f32> {
     let trace_size = vec2<i32>(textureDimensions(ssr_trace_texture));
     let trace_coord = ssr_trace_coord(frag_coord.xy);
@@ -165,8 +140,6 @@ fn ssr_upsample_mirror(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) ->
     let bilinear = fract(trace_coord);
     let view_z = ssr_view_z(frag_coord.z);
 
-    // The weighted sum of hit distances, and the total weight of hits and of all
-    // rays.
     var hit_distance_sum = 0.0;
     var hit_weight = 0.0;
     var total_weight = 0.0;
@@ -197,38 +170,26 @@ fn ssr_upsample_mirror(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) ->
     if (radiance.a == 0.0) {
         return vec4(0.0);
     }
-    // The environment map fills in for the rays that missed.
     return radiance * (hit_weight / total_weight);
 }
 
-/// The weight of a ray by how close the depth that it started from is to this
-/// pixel's.
 fn ssr_depth_weight(origin_depth: f32, view_z: f32) -> f32 {
     var scale = max(abs(view_z), 1e-4);
-    // The size of an orthographic view doesn't depend on the distance.
     if (is_orthographic()) {
         scale = 2.0 / view.clip_from_view[1][1];
     }
     return exp(-SSR_DEPTH_REJECTION * abs(depth_ndc_to_view_z(origin_depth) - view_z) / scale);
 }
 
-/// How far to trace a pixel's own ray at the edge of a reflected object, relative
-/// to the average hit distance of the nearest rays. Some of those missed, so
-/// there's rarely anything to hit beyond the object.
+/// Relative to the hits nearby. Rays that miss would otherwise cross the whole view.
 const SSR_EDGE_RAY_LENGTH: f32 = 1.5;
 
-/// The normal of the last ray that `ssr_resolve_mirror` traced for this pixel, and
-/// what that returned. A clearcoat usually has the same normal as its base layer.
+/// A clearcoat usually has the base layer's normal, so this saves tracing its ray again.
 @if(SSR_APPROXIMATE) var<private> ssr_last_normal: vec3<f32>;
 @if(SSR_APPROXIMATE) var<private> ssr_last_reflection: vec4<f32>;
 
-/// Finds the mirror reflection of a pixel, given the average hit distance of the
-/// nearest rays and the fraction of them that hit. Alpha is 1 for a hit and 0 for
-/// a miss.
-///
-/// At the edge of a reflected object, the nearest rays disagree, and
-/// interpolating them would show their grid as stair steps. Trace this pixel's
-/// own ray there instead.
+/// At the edge of a reflected object, the nearest rays disagree, and interpolating them
+/// would show their grid as stair steps.
 @if(SSR_APPROXIMATE)
 fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fraction: f32) -> vec4<f32> {
     if (hit_fraction >= 0.999) {
@@ -237,7 +198,7 @@ fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fra
     if (any(ssr_last_normal != pbr_input.N)) {
         ssr_last_normal = pbr_input.N;
         ssr_last_reflection = vec4(0.0);
-        let result = ssr_raymarch_skip_self(
+        let result = ssr_raymarch(
             reflect(-pbr_input.V, pbr_input.N),
             pbr_input.world_position.xyz,
             pbr_input.N,
@@ -251,35 +212,26 @@ fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fra
     return ssr_last_reflection;
 }
 
-/// Samples the mirror reflection of a pixel at a given hit distance. Alpha is 1
-/// for a hit and 0 for a miss.
 fn ssr_sample_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32) -> vec4<f32> {
     let N = pbr_input.N;
     let V = pbr_input.V;
     let P = pbr_input.world_position.xyz;
-    // The hit distance varies smoothly across a surface, so interpolate it and
-    // reproject. Blending the colors of nearby rays would blur the reflection.
     let hit_ndc = position_world_to_ndc(P + reflect(-V, N) * hit_distance);
     let hit_uv = ndc_to_depth_uv(hit_ndc.xy);
-    // Near the edge of a reflected object, this pixel's ray may miss what nearby
-    // rays hit. Test against the full-resolution depth to keep the edge sharp.
     let scene_depth = textureLoad(depth_prepass_texture, ssr_uv_to_depth_texel(hit_uv), 0);
     let scene_view_z = ssr_view_z(scene_depth);
     let hit_view_z = ssr_view_z(hit_ndc.z);
-    // Behind the camera, the hit's depth is negative.
     if (hit_ndc.z <= 0.0 || any(abs(hit_ndc.xy) > vec2(1.0)) ||
         abs(scene_view_z - hit_view_z) > ssr_settings.thickness) {
         return vec4(0.0);
     }
-    // Near the base of a rounded object, the interpolated distance can be too
-    // short and land on the reflecting surface itself.
-    if (ssr_hit_own_surface(hit_uv, reflect(-V, N), P, N)) {
+    // The interpolated distance can fall short near the base of a rounded object.
+    if (ssr_is_self_intersection(hit_uv, reflect(-V, N), P, N)) {
         return vec4(0.0);
     }
     return ssr_hit_radiance(hit_uv);
 }
 
-/// The light from where a ray hit, with 1 in alpha.
 fn ssr_hit_radiance(hit_uv: vec2<f32>) -> vec4<f32> {
     @if(SSR_HISTORY) {
         let last = ssr_history(hit_uv);

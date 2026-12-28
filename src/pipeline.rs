@@ -1,5 +1,3 @@
-//! The pipelines of screen-space reflections, and their bind group layouts.
-
 use bevy::{
     asset::{AssetServer, Assets, Handle, load_embedded_asset},
     core_pipeline::{
@@ -44,34 +42,17 @@ use crate::{ScreenSpaceReflectionsUniform, history::SsrHistorySource};
 #[derive(Component, Deref, DerefMut)]
 pub struct ScreenSpaceReflectionsPipelineId(pub CachedRenderPipelineId);
 
-/// Identifies the pipeline of the separate trace pass, for views that trace at
-/// reduced resolution or in [`ScreenSpaceReflectionsMode::Approximate`].
-///
-/// [`ScreenSpaceReflectionsMode::Approximate`]: crate::ScreenSpaceReflectionsMode::Approximate
 #[derive(Component, Deref, DerefMut)]
 pub struct ScreenSpaceReflectionsTracePipelineId(pub CachedRenderPipelineId);
 
-/// Identifies the blur pipelines of a view in
-/// [`ScreenSpaceReflectionsMode::Approximate`]: the far blur, the wide
-/// blur, and then the final one.
-///
-/// [`ScreenSpaceReflectionsMode::Approximate`]: crate::ScreenSpaceReflectionsMode::Approximate
+/// Of the `BlurFar`, `BlurWide` and `Blur` passes.
 #[derive(Component, Deref, DerefMut)]
 pub struct ScreenSpaceReflectionsBlurPipelineIds(pub [CachedRenderPipelineId; 3]);
 
-/// The format of [`ViewScreenSpaceReflectionsTraceTexture`]. It packs each
-/// ray's direction, hit distance and origin depth, and either its PDF
-/// (stochastic mode) or its surface's roughness and blur shape (approximate
-/// mode).
-///
-/// [`ViewScreenSpaceReflectionsTraceTexture`]: crate::ViewScreenSpaceReflectionsTraceTexture
+/// See the fragment shader in `trace.wesl` for the layout.
 pub(crate) const SSR_TRACE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
 
-/// The format of the textures in [`ViewScreenSpaceReflectionsBlurTextures`],
-/// except the tiles.
-///
-/// [`ViewScreenSpaceReflectionsBlurTextures`]: crate::ViewScreenSpaceReflectionsBlurTextures
-pub(crate) const SSR_REFLECTION_PYRAMID_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+pub(crate) const SSR_BLUR_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 /// Identifies a specific configuration of the SSR pipeline shader.
 ///
@@ -81,102 +62,72 @@ pub struct ScreenSpaceReflectionsPipelineKey {
     mesh_pipeline_view_key: MeshPipelineViewLayoutKey,
     target_format: TextureFormat,
     use_depth_pyramid: bool,
-    /// Whether a separate pass traces the rays: at reduced resolution, or in
-    /// approximate mode.
     separate_trace_pass: bool,
-    /// Whether [`ScreenSpaceReflections::mode`](crate::ScreenSpaceReflections::mode) is
-    /// [`ScreenSpaceReflectionsMode::Approximate`](crate::ScreenSpaceReflectionsMode::Approximate).
     approximate: bool,
-    /// Whether hits sample the previous frame's antialiased color.
-    pub(crate) history: bool,
-    /// Which of the passes this pipeline is for.
+    pub(crate) sample_history: bool,
     pass: ScreenSpaceReflectionsPass,
 }
 
-/// The passes that the SSR pipeline shader is specialized for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenSpaceReflectionsPass {
-    /// Traces rays to a texture.
     Trace,
-    /// Blurs mip levels 2 and up, at a quarter of the trace resolution.
+    /// Mip levels 2 and up.
     BlurFar,
-    /// Blurs mip level 1, at half the trace resolution, and adds the result of
-    /// [`Self::BlurFar`].
+    /// Mip level 1.
     BlurWide,
-    /// Blurs mip level 0, and adds the result of [`Self::BlurWide`].
+    /// Mip level 0.
     Blur,
-    /// Composites the reflections, tracing them first if there's no trace pass.
     Composite,
 }
 
 impl ScreenSpaceReflectionsPipelineKey {
-    /// The key of another pass of the same view, given that of its composite
-    /// pass.
     pub(crate) fn for_pass(self, pass: ScreenSpaceReflectionsPass) -> Self {
         match pass {
             ScreenSpaceReflectionsPass::Trace | ScreenSpaceReflectionsPass::Composite => {
                 Self { pass, ..self }
             }
-            // The blur passes don't use these, so fix them to avoid compiling
-            // duplicate pipelines.
+            // Avoid compiling duplicate pipelines.
             ScreenSpaceReflectionsPass::BlurFar
             | ScreenSpaceReflectionsPass::BlurWide
             | ScreenSpaceReflectionsPass::Blur => Self {
                 pass,
-                target_format: SSR_REFLECTION_PYRAMID_FORMAT,
+                target_format: SSR_BLUR_TEXTURE_FORMAT,
                 use_depth_pyramid: false,
-                history: false,
+                sample_history: false,
                 ..self
             },
         }
     }
 
-    /// What this pass binds.
     pub(crate) fn bindings(self) -> SsrBindings {
-        let history = self.history;
+        let sample_history = self.sample_history;
         match self.pass {
             ScreenSpaceReflectionsPass::BlurFar
             | ScreenSpaceReflectionsPass::BlurWide
             | ScreenSpaceReflectionsPass::Blur => SsrBindings::Blur,
             ScreenSpaceReflectionsPass::Composite if self.approximate => {
-                SsrBindings::CompositeApproximate { history }
+                SsrBindings::CompositeApproximate { sample_history }
             }
             ScreenSpaceReflectionsPass::Composite if self.separate_trace_pass => {
                 SsrBindings::CompositeStochastic
             }
             ScreenSpaceReflectionsPass::Trace | ScreenSpaceReflectionsPass::Composite => {
-                SsrBindings::Trace { history }
+                SsrBindings::Trace { sample_history }
             }
         }
     }
 }
 
-/// What a pass binds in group 2.
-///
-/// All passes share the same binding numbers, but each binds only what it
-/// reads, because devices may support no more than 16 sampled textures per
-/// shader stage. Bevy's view bind group already uses up to 10 with an environment
-/// map, TAA and SSAO, and more with other features.
+/// Each pass binds only what it reads, because devices may support no more than 16 sampled
+/// textures per shader stage.
 #[derive(Clone, Copy)]
 pub(crate) enum SsrBindings {
-    /// The trace pass, or the composite pass when it traces the rays itself.
-    Trace {
-        /// Whether hits sample the previous frame.
-        history: bool,
-    },
-    /// Both blur passes.
+    Trace { sample_history: bool },
     Blur,
-    /// The composite pass in approximate mode.
-    CompositeApproximate {
-        /// Whether hits sample the previous frame.
-        history: bool,
-    },
-    /// The composite pass in stochastic mode with a separate trace pass.
+    CompositeApproximate { sample_history: bool },
     CompositeStochastic,
 }
 
-/// The layout for each of the [`SsrBindings`]. The render system creates the
-/// matching bind groups.
 struct SsrBindGroupLayouts {
     trace: BindGroupLayoutDescriptor,
     trace_history: BindGroupLayoutDescriptor,
@@ -227,8 +178,6 @@ impl SsrBindGroupLayouts {
             ShaderStages::FRAGMENT,
             (
                 color_sampler,
-                depth_linear_sampler,
-                depth_nearest_sampler,
                 trace,
                 reflection_pyramid,
                 distance_pyramid,
@@ -256,15 +205,7 @@ impl SsrBindGroupLayouts {
         );
         let composite_stochastic_entries = BindGroupLayoutEntries::with_indices(
             ShaderStages::FRAGMENT,
-            (
-                color,
-                color_sampler,
-                depth_linear_sampler,
-                depth_nearest_sampler,
-                blue_noise,
-                trace,
-                settings,
-            ),
+            (color, color_sampler, blue_noise, trace, settings),
         );
 
         Self {
@@ -291,13 +232,19 @@ impl SsrBindGroupLayouts {
 
     fn get(&self, bindings: SsrBindings) -> &BindGroupLayoutDescriptor {
         match bindings {
-            SsrBindings::Trace { history: false } => &self.trace,
-            SsrBindings::Trace { history: true } => &self.trace_history,
+            SsrBindings::Trace {
+                sample_history: false,
+            } => &self.trace,
+            SsrBindings::Trace {
+                sample_history: true,
+            } => &self.trace_history,
             SsrBindings::Blur => &self.blur,
-            SsrBindings::CompositeApproximate { history: false } => &self.composite_approximate,
-            SsrBindings::CompositeApproximate { history: true } => {
-                &self.composite_approximate_history
-            }
+            SsrBindings::CompositeApproximate {
+                sample_history: false,
+            } => &self.composite_approximate,
+            SsrBindings::CompositeApproximate {
+                sample_history: true,
+            } => &self.composite_approximate_history,
             SsrBindings::CompositeStochastic => &self.composite_stochastic,
         }
     }
@@ -357,12 +304,10 @@ pub struct ScreenSpaceReflectionsPipeline {
 }
 
 impl ScreenSpaceReflectionsPipeline {
-    /// The layout of a pass's bind group 2.
     pub(crate) fn bind_group_layout(&self, bindings: SsrBindings) -> &BindGroupLayoutDescriptor {
         self.bind_group_layouts.get(bindings)
     }
 
-    /// The layouts of a pipeline's bind groups.
     fn layouts(&self, key: ScreenSpaceReflectionsPipelineKey) -> Vec<BindGroupLayoutDescriptor> {
         let view_layout = self
             .mesh_view_layouts
@@ -374,8 +319,7 @@ impl ScreenSpaceReflectionsPipeline {
         ]
     }
 
-    /// The number of sampled textures that a pipeline binds, which devices limit.
-    /// Binding arrays have a limit of their own.
+    /// Leaves out binding arrays, which have a limit of their own.
     fn sampled_texture_count(&self, key: ScreenSpaceReflectionsPipelineKey) -> usize {
         self.layouts(key)
             .iter()
@@ -389,33 +333,25 @@ impl ScreenSpaceReflectionsPipeline {
     }
 }
 
-/// The pipelines of `depth_pyramid.wesl`.
 #[derive(Resource)]
 pub struct SsrDepthPyramidPipelines {
     pub(crate) first_layout: BindGroupLayoutDescriptor,
     pub(crate) downsample_layout: BindGroupLayoutDescriptor,
-    /// Downsamples the depth prepass to the first 4 mip levels.
     pub(crate) first: CachedComputePipelineId,
-    /// Downsamples the last of those to the other 4.
     pub(crate) downsample: CachedComputePipelineId,
 }
 
-/// The pipelines of `reflection_pyramid.wesl`.
 #[derive(Resource)]
 pub struct SsrReflectionPyramidPipelines {
     pub(crate) first_layout: BindGroupLayoutDescriptor,
     pub(crate) layout: BindGroupLayoutDescriptor,
-    /// Downsamples mip level 0 to level 1, and finds the maximum reach per tile.
     pub(crate) first: CachedComputePipelineId,
-    /// Downsamples any further mip level to the next.
     pub(crate) downsample: CachedComputePipelineId,
 }
 
-/// The pipelines of `ssr_tiles.wesl`.
 #[derive(Resource)]
 pub struct SsrTilePipelines {
     pub(crate) layout: BindGroupLayoutDescriptor,
-    /// Dilates the maximum reach per tile along rows, and then along columns.
     pub(crate) ids: [CachedComputePipelineId; 2],
 }
 
@@ -526,7 +462,7 @@ pub(crate) fn init_ssr_reflection_pyramid_pipelines(
     let source = binding_types::texture_2d(TextureSampleType::Float { filterable: true });
     let destination =
         |format| binding_types::texture_storage_2d(format, StorageTextureAccess::WriteOnly);
-    let pyramid_destination = destination(SSR_REFLECTION_PYRAMID_FORMAT);
+    let pyramid_destination = destination(SSR_BLUR_TEXTURE_FORMAT);
     let layout_entries = DynamicBindGroupLayoutEntries::sequential(
         ShaderStages::COMPUTE,
         (
@@ -616,8 +552,6 @@ pub fn prepare_ssr_pipelines(
     )>,
 ) {
     for (entity, extracted_view, ssr_uniform, taa, depth_prepass, deferred_prepass) in &views {
-        // The pipelines read the prepass textures, so remove them if a view stops
-        // rendering those.
         if !depth_prepass || !deferred_prepass {
             remove_pipelines(&mut commands, entity);
             continue;
@@ -629,12 +563,11 @@ pub fn prepare_ssr_pipelines(
             mesh_pipeline_view_key: (*view_key).into(),
             target_format: extracted_view.target_format,
             use_depth_pyramid: ssr_uniform.depth_pyramid_max_steps > 0,
-            separate_trace_pass: ssr_uniform.resolution_scale > 1 || ssr_uniform.approximate != 0,
+            separate_trace_pass: ssr_uniform.trace_block_size > 1 || ssr_uniform.approximate != 0,
             approximate: ssr_uniform.approximate != 0,
-            history: taa && ssr_uniform.approximate != 0,
+            sample_history: taa && ssr_uniform.approximate != 0,
             pass: ScreenSpaceReflectionsPass::Composite,
         };
-        // No other pass binds more textures than the composite pass.
         let max_textures = render_device.limits().max_sampled_textures_per_shader_stage as usize;
         let texture_count = ssr_pipeline.sampled_texture_count(key);
         if texture_count > max_textures {
@@ -647,13 +580,10 @@ pub fn prepare_ssr_pipelines(
         }
         let pipeline_id = pipelines.specialize(&pipeline_cache, &ssr_pipeline, key);
 
-        // Note which pipeline was used.
         commands
             .entity(entity)
             .insert((key, ScreenSpaceReflectionsPipelineId(pipeline_id)));
 
-        // At reduced resolution or in approximate mode, a separate pass traces
-        // the rays.
         if key.separate_trace_pass {
             let trace_pipeline_id = pipelines.specialize(
                 &pipeline_cache,
@@ -669,7 +599,6 @@ pub fn prepare_ssr_pipelines(
                 .remove::<ScreenSpaceReflectionsTracePipelineId>();
         }
 
-        // In approximate mode, separate passes blur the reflections.
         if key.approximate {
             let blur_pipeline_ids = [
                 ScreenSpaceReflectionsPass::BlurFar,
@@ -688,7 +617,6 @@ pub fn prepare_ssr_pipelines(
     }
 }
 
-/// Turns off screen space reflections for a view.
 fn remove_pipelines(commands: &mut Commands, view: Entity) {
     commands.entity(view).remove::<(
         ScreenSpaceReflectionsPipelineKey,
@@ -734,7 +662,7 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
             shader_defs.push("ATMOSPHERE".into());
         }
 
-        if key.history {
+        if key.sample_history {
             shader_defs.push("SSR_HISTORY".into());
         }
 
@@ -800,18 +728,16 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
                 shader: shader.clone(),
                 shader_defs,
                 targets: match key.pass {
-                    // The rays, and mip level 0 of the reflection and distance
-                    // pyramids.
                     ScreenSpaceReflectionsPass::Trace if key.approximate => vec![
                         SSR_TRACE_TEXTURE_FORMAT,
-                        SSR_REFLECTION_PYRAMID_FORMAT,
-                        SSR_REFLECTION_PYRAMID_FORMAT,
+                        SSR_BLUR_TEXTURE_FORMAT,
+                        SSR_BLUR_TEXTURE_FORMAT,
                     ],
                     ScreenSpaceReflectionsPass::Trace => vec![SSR_TRACE_TEXTURE_FORMAT],
                     ScreenSpaceReflectionsPass::BlurFar | ScreenSpaceReflectionsPass::BlurWide => {
-                        vec![SSR_REFLECTION_PYRAMID_FORMAT; 2]
+                        vec![SSR_BLUR_TEXTURE_FORMAT; 2]
                     }
-                    ScreenSpaceReflectionsPass::Blur => vec![SSR_REFLECTION_PYRAMID_FORMAT; 4],
+                    ScreenSpaceReflectionsPass::Blur => vec![SSR_BLUR_TEXTURE_FORMAT; 4],
                     ScreenSpaceReflectionsPass::Composite => vec![key.target_format],
                 }
                 .into_iter()

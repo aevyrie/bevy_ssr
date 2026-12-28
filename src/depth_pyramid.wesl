@@ -1,21 +1,13 @@
-//! Builds the hierarchical depth buffer (Hi-Z) used to accelerate screen space
-//! reflection raymarching.
+//! Builds a mip chain of the nearest depth in each block of pixels, which reflection rays
+//! skip empty space with. Bevy uses reversed Z, so the nearest depth is the largest.
 //!
-//! Each texel of mip level `L` stores the depth of the *nearest* surface within
-//! the `2^L × 2^L` block of full-resolution pixels it covers. Bevy uses reversed
-//! Z, so the nearest surface has the *largest* depth value: in reversed-Z terms
-//! this is a max filter, which is a min filter on view-space distance.
+//! Level 0 is the depth prepass itself, so mip 0 of the texture holds level 1. The texture
+//! is padded so that every level is exactly half the size of the previous one, because the
+//! traversal finds cells by shifting pixel coordinates. The padding holds a depth of 0, the
+//! furthest.
 //!
-//! A ray that stays in front of a cell's nearest depth can't intersect anything
-//! inside that cell, so the raymarcher can skip the whole cell in one step.
-//!
-//! Level 0 is the depth prepass itself, so mip 0 of the pyramid's texture holds
-//! level 1. The texture is padded so that every level is exactly half the size of
-//! the previous one, and the padding holds a depth of 0, the furthest.
-//!
-//! Each dispatch builds 4 levels, because every further dispatch would have to
-//! wait for the one before it. A workgroup reduces 16x16 texels of its source to
-//! one, and shares the levels in between through workgroup memory.
+//! Each dispatch builds 4 levels, because every further dispatch would have to wait for
+//! the one before it.
 
 @if(FIRST_LEVELS)
 @group(0) @binding(0) var source_depth: texture_depth_2d;
@@ -27,8 +19,6 @@
 @group(0) @binding(3) var destination_2: texture_storage_2d<r32float, write>;
 @group(0) @binding(4) var destination_3: texture_storage_2d<r32float, write>;
 
-/// The workgroup's texels of the last level built. A texel that covers several
-/// invocations is at the first of them.
 var<workgroup> shared_depths: array<array<f32, 8>, 8>;
 
 @compute
@@ -62,8 +52,6 @@ fn downsample_depth(
     }
 }
 
-/// Replaces a texel of `shared_depths` with the nearest of the 2x2 texels, `stride`
-/// invocations apart, that start at it.
 fn downsample_shared(local: vec2<u32>, stride: u32) -> f32 {
     let nearest = max(
         max(shared_depths[local.y][local.x], shared_depths[local.y][local.x + stride]),
@@ -73,7 +61,6 @@ fn downsample_shared(local: vec2<u32>, stride: u32) -> f32 {
     return nearest;
 }
 
-/// Loads a texel of the source, or 0 outside it.
 fn load_depth(texel: vec2<u32>) -> f32 {
     if (any(texel >= textureDimensions(source_depth))) {
         return 0.0;
