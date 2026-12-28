@@ -192,6 +192,7 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
 
     var gradient = vec2(0.0);
     var best_score = -1.0;
+    let coverage = dot(source.coverages * vec4(1.0), vec4(1.0));
     for (var i = 0; i < 3; i += 1) {
         for (var j = 0; j < 3; j += 1) {
             let candidate = vec2(x_gradients[i], y_gradients[j]);
@@ -201,6 +202,9 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
                 let residuals = source.depths[row] - furthest_depth - candidate.x * x_offsets - candidate.y * y_offsets[row];
                 score += dot(source.coverages[row], saturate(2.0 - abs(residuals) / tolerance));
             }
+            // Between equal ones, prefer the flattest, which rejects the most. Otherwise,
+            // reflections near edges flash for single frames in motion.
+            score -= 1e-3 * coverage * length(candidate) / max(abs(furthest_depth), 1e-6);
             if (score > best_score) {
                 best_score = score;
                 gradient = candidate;
