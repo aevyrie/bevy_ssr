@@ -32,6 +32,7 @@ import package::common::{
 };
 import package::lobe::{
     ssr_reflects_alike,
+    supported_lobe_share,
     lobe_share,
     ssr_footprint,
     ssr_footprints_match,
@@ -97,7 +98,7 @@ struct SsrBlurOutput {
 
 struct SsrBlurWideOutput {
     @location(0) hit: vec4<f32>,
-    /// `blur` and `miss`.
+    /// `blur`, `miss`, and `support`.
     @location(1) width: vec4<f32>,
 }
 
@@ -124,7 +125,7 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurWideOutput {
     let texel = SSR_BLUR_SCALE * vec2<i32>(in.position.xy);
     let ray = textureLoad(ssr_trace_texture, texel, 0);
     var output: SsrBlurWideOutput;
-    output.width = vec4(0.0, 1.0, 0.0, 0.0);
+    output.width = vec4(0.0, 1.0, 1.0, 0.0);
     if (ray.w == 0u || !ssr_blur_reaches(texel)) {
         return output;
     }
@@ -135,7 +136,7 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurWideOutput {
     let footprint = ssr_footprint(frag_coord, pbr_input, 0.0, 0.0, lobe);
     let wide = ssr_blur_wide(pbr_input, footprint, ssr_blur_plane(frag_coord, gbuffer));
     output.hit = wide.hit;
-    output.width = vec4(wide.blur, wide.miss, 0.0, 0.0);
+    output.width = vec4(wide.blur, wide.miss, wide.support, 0.0);
     return output;
 }
 
@@ -158,11 +159,11 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurOutput {
         frag_coord, pbr_input, max(hit_distance, 0.0), select(0.0, 1.0, hit_distance >= 0.0), lobe);
     let plane = ssr_blur_plane(frag_coord, gbuffer);
 
-    let near = ssr_blur_level(footprint, plane, 0u);
     let far = ssr_interpolate_wide(pbr_input, footprint);
+    let near = ssr_blur_level(footprint, plane, 0u, far.support);
     output.near = near.hit;
     let blur = (near.blur + far.blur) / max(near.hit.a + far.hit.a, 1e-6);
-    let near_share = lobe_share(blur, 0u, footprint.level_count);
+    let near_share = supported_lobe_share(blur, 0u, footprint.level_count, far.support);
     let near_part = near.hit.a + near_share * near.miss;
     let total = near_part + far.hit.a + (1.0 - near_share) * far.miss;
     output.width = vec4(near.blur, near.miss, near_share, total);
@@ -197,16 +198,22 @@ fn fragment(in: FullscreenVertexOutput) -> SsrBlurOutput {
 fn ssr_blur_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint, plane: SsrBlurPlane) -> SsrBlurLevel {
     var wide: SsrBlurLevel;
     var missed: array<f32, SSR_MAX_PYRAMID_LEVELS>;
-    for (var k = 2u; k < footprint.level_count; k += 1u) {
-        let level = ssr_blur_level(footprint, plane, k);
-        wide.hit += level.hit;
-        wide.blur += level.blur;
+    var supports: array<f32, SSR_MAX_PYRAMID_LEVELS + 1>;
+    var support = 1.0;
+    supports[footprint.level_count] = 1.0;
+    for (var k = footprint.level_count - 1u; k >= 2u; k -= 1u) {
+        let level = ssr_blur_level(footprint, plane, k, support);
+        support = level.support;
+        wide.hit += support * level.hit;
+        wide.blur += support * level.blur;
         missed[k] = level.miss;
+        supports[k] = support;
     }
+    wide.support = support;
     let blur = wide.blur / max(wide.hit.a, 1e-6);
     var share = 0.0;
     for (var k = 2u; k < footprint.level_count; k += 1u) {
-        let level_share = max(lobe_share(blur, k, footprint.level_count), 1e-6);
+        let level_share = max(supports[k] * supported_lobe_share(blur, k, footprint.level_count, supports[k + 1u]), 1e-6);
         share += level_share;
         wide.miss += level_share * missed[k];
     }
@@ -216,17 +223,17 @@ fn ssr_blur_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint, plane:
 
 @if(SSR_BLUR_WIDE && !SSR_BLUR_FAR)
 fn ssr_blur_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint, plane: SsrBlurPlane) -> SsrBlurLevel {
-    let near = ssr_blur_level(footprint, plane, 1u);
     if (footprint.level_count <= 2u) {
-        return near;
+        return ssr_blur_level(footprint, plane, 1u, 1.0);
     }
     let far = ssr_interpolate_wide(pbr_input, footprint);
-    let hit = near.hit + far.hit;
-    let blur = near.blur + far.blur;
+    let near = ssr_blur_level(footprint, plane, 1u, far.support);
+    let hit = near.support * near.hit + far.hit;
+    let blur = near.support * near.blur + far.blur;
     let log2_scale = blur / max(hit.a, 1e-6);
-    let near_share = max(lobe_share(log2_scale, 1u, footprint.level_count), 1e-6);
+    let near_share = max(near.support * supported_lobe_share(log2_scale, 1u, footprint.level_count, far.support), 1e-6);
     let far_share = max(1.0 - lobe_share(log2_scale, 0u, footprint.level_count) - near_share, 1e-6);
-    return SsrBlurLevel(hit, blur, (near_share * near.miss + far_share * far.miss) / (near_share + far_share));
+    return SsrBlurLevel(hit, blur, (near_share * near.miss + far_share * far.miss) / (near_share + far_share), near.support);
 }
 
 @if(!SSR_BLUR_FAR)
@@ -235,7 +242,7 @@ fn ssr_interpolate_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint)
     let between = own_texel & vec2(1);
     let last = vec2<i32>(textureDimensions(ssr_blur_wide_hit)) - 1;
     var hit = vec4(0.0);
-    var width = vec2(0.0);
+    var width = vec3(0.0);
     var match_weight = 0.0;
     for (var y = 0; y <= between.y; y += 1) {
         for (var x = 0; x <= between.x; x += 1) {
@@ -247,26 +254,27 @@ fn ssr_interpolate_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint)
                     * select(SSR_OTHER_FOOTPRINT_WEIGHT, 1.0, ssr_footprints_match(ray, pbr_input));
                 match_weight += w;
                 hit += w * textureLoad(ssr_blur_wide_hit, texel, 0);
-                width += w * textureLoad(ssr_blur_wide_width, texel, 0).xy;
+                width += w * textureLoad(ssr_blur_wide_width, texel, 0).xyz;
             }
         }
     }
     if (match_weight == 0.0) {
-        return SsrBlurLevel(vec4(0.0), 0.0, 1.0);
+        return SsrBlurLevel(vec4(0.0), 0.0, 1.0, 1.0);
     }
-    return SsrBlurLevel(hit / match_weight, width.x / match_weight, width.y / match_weight);
+    width /= match_weight;
+    return SsrBlurLevel(hit / match_weight, width.x, width.y, width.z);
 }
 
 /// Samples alternate sides to hide texel edges. In the wide blur, that would leave ripples
 /// next to bright lights. Instead, it samples halfway between texels where the lobe is
 /// long, which also takes about 40% less time.
-fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBlurLevel {
+fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_support: f32) -> SsrBlurLevel {
     // The far blur's samples reach past the adjacent tiles.
     @if(!SSR_BLUR_FAR) {
         let tile = vec2<i32>(footprint.trace_uv * footprint.trace_size) / SSR_TILE_SIZE;
         let least_blur = textureLoad(ssr_tile_reach, tile, 0).y + footprint.spread_log2;
-        if (least_blur >= f32(k) + SSR_LEVEL_MAX_BLUR) {
-            return SsrBlurLevel(vec4(0.0), 0.0, 1.0);
+        if (coarser_support == 1.0 && least_blur >= f32(k) + SSR_LEVEL_MAX_BLUR) {
+            return SsrBlurLevel(vec4(0.0), 0.0, 1.0, 1.0);
         }
     }
     let texel_size = exp2(f32(k));
@@ -286,6 +294,7 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBl
     var hit_blur = 0.0;
     var miss = 0.0;
     var traced = 0.0;
+    var covered = 0.0;
     var tap_count = 2 * tap_pairs + 1;
     var between_texels = false;
     var first_t = 0.0;
@@ -324,6 +333,7 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBl
         let uv = trace_position / footprint.trace_size;
         var distance_sample = textureSampleLevel(ssr_distance_pyramid, color_sampler, uv, f32(k));
         var reflection = textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(k));
+        covered += weight * distance_sample.y;
         let off_plane = ssr_depth_off_plane(plane, distance_sample, offset);
         if (off_plane > SSR_FILL_MIN_COVERED * depth_change) {
             let on_surface = saturate(
@@ -358,16 +368,19 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBl
             let seen = own_contact_distance / (footprint.tan_elevation * footprint.cos2_elevation * along_sigma)
                 * (atan(ends * footprint.tan_elevation / own_contact_distance) - footprint.elevation)
                 - t * (1.0 - footprint.cos_axis_to_incidence) / along_sigma;
-            let covered = gaussian_cdf(seen);
-            let seen_weight = (covered.y - covered.x) * lobe_share(blur, k, footprint.level_count);
+            let seen_part = gaussian_cdf(seen);
+            let seen_weight = (seen_part.y - seen_part.x) * supported_lobe_share(blur, k, footprint.level_count, coarser_support);
             hit += seen_weight * reflection;
             hit_blur += seen_weight * reflection.a * blur;
         }
     }
     if (traced <= 1e-6) {
-        return SsrBlurLevel(vec4(0.0), 0.0, 0.0);
+        return SsrBlurLevel(vec4(0.0), 0.0, 0.0, 0.0);
     }
-    return SsrBlurLevel(hit / traced, hit_blur / traced, miss / traced);
+    // On small parts, few texels of the coarse levels pass the depth test, and those flicker
+    // in blocks. Reducing the support as soon as any fail made floors less accurate.
+    let support = saturate(2.0 * traced / covered);
+    return SsrBlurLevel(hit / traced, hit_blur / traced, miss / traced, support);
 }
 
 fn ssr_blur_plane(frag_coord: vec4<f32>, gbuffer: vec4<u32>) -> SsrBlurPlane {

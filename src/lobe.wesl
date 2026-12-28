@@ -92,6 +92,8 @@ struct SsrBlurLevel {
     /// The log2 of the blur width, premultiplied by `hit.a`.
     blur: f32,
     miss: f32,
+    /// How much of the level is on the pixel's surface. The next finer level takes over the rest.
+    support: f32,
 }
 
 fn ssr_flat_lobe(long_axis: vec2<f32>) -> SsrLobe {
@@ -211,6 +213,11 @@ fn lobe_share(log2_scale: f32, k: u32, count: u32) -> f32 {
     let top = select(1.0, below, k + 1u < count);
     let bottom = select(0.0, below_squared * below_squared, k > 0u);
     return top - bottom;
+}
+
+/// Like above, plus the part of the coarser levels' shares that they can't represent.
+fn supported_lobe_share(log2_scale: f32, k: u32, count: u32, coarser_support: f32) -> f32 {
+    return mix(lobe_share(log2_scale, k, k + 1u), lobe_share(log2_scale, k, count), coarser_support);
 }
 
 /// In trace texels.

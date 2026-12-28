@@ -293,7 +293,7 @@ fn approximate_ssr(
     let footprint = ssr_footprint(frag_coord, pbr_input, rays.hit_distance, rays.hit_fraction, rays.lobe);
     // Without this, more pixels would have to restore detail that is hardly visible.
     let fade = saturate(near_part / (SSR_DETAIL_MIN_PART * total) - 1.0);
-    let sharp = ssr_restore_detail(pbr_input, footprint, SsrBlurLevel(near, width.x, width.y), fade);
+    let sharp = ssr_restore_detail(pbr_input, footprint, SsrBlurLevel(near, width.x, width.y, 1.0), fade);
     let hit = max(all * total - near, vec4(0.0)) + sharp.hit;
     if (hit.a <= 1e-6) {
         return vec4(0.0);
@@ -329,7 +329,7 @@ fn ssr_restore_detail(
     if (own.a == 0.0 && level.hit.a <= 1e-5) {
         part = 0.0;
     }
-    return SsrBlurLevel(vec4(color * part, part), blur * part, mix(level.miss, 1.0 - own_hit_fraction, sharp));
+    return SsrBlurLevel(vec4(color * part, part), blur * part, mix(level.miss, 1.0 - own_hit_fraction, sharp), 1.0);
 }
 
 @if(SSR_READ_TRACE && SSR_APPROXIMATE)
