@@ -69,8 +69,12 @@ const SSR_SAMPLE_SPACING: f32 = 2.0;
 const SSR_SAMPLE_SPACING: f32 = 1.0;
 
 /// How far the samples reach to either side along the long axis, in standard
-/// deviations. That's 98.8% of a Gaussian.
+/// deviations. That's 98.8% of a Gaussian in the wide blur, and 95.4% in the
+/// final one, which takes the most time.
+@if(SSR_BLUR_WIDE)
 const SSR_BLUR_EXTENT: f32 = 2.5;
+@if(!SSR_BLUR_WIDE)
+const SSR_BLUR_EXTENT: f32 = 2.0;
 
 /// The furthest they reach, in texels of the level, which limits their number.
 const SSR_MAX_BLUR_EXTENT: f32 = 32.0;
