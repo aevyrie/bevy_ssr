@@ -407,8 +407,9 @@ fn ssr_depth_gradient(pixel: vec2<i32>, depth: f32) -> vec2<f32> {
 
 fn ssr_depth_off_plane(plane: SsrBlurPlane, distance_sample: vec4<f32>, offset: vec2<f32>) -> f32 {
     let in_front = distance_sample.w / max(distance_sample.y, 1e-6) - plane.plane_depth - dot(plane.gradient, offset);
-    // Convex surfaces curve away behind the plane.
-    return select(in_front, abs(in_front), plane.is_flat);
+    // Convex surfaces curve away behind the plane. On flat ones, a lower factor lets light
+    // leak around sharp edges, and a higher one makes reflections on floors less accurate.
+    return select(in_front, max(in_front, -2.0 * in_front), plane.is_flat);
 }
 
 fn ssr_depth_tolerance(plane: SsrBlurPlane, k: u32) -> f32 {
