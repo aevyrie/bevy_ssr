@@ -308,10 +308,7 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBl
         let offset = trace_position - footprint.trace_uv * footprint.trace_size;
         let uv = trace_position / footprint.trace_size;
         var distance_sample = textureSampleLevel(ssr_distance_pyramid, color_sampler, uv, f32(k));
-        var reflection = vec4(0.0);
-        if (distance_sample.x > 0.0) {
-            reflection = textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(k));
-        }
+        var reflection = textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(k));
         let off_plane = ssr_depth_off_plane(plane, distance_sample, offset);
         if (off_plane > SSR_FILL_MIN_COVERED * depth_change) {
             let on_surface = saturate(
