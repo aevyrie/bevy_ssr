@@ -150,6 +150,14 @@ fn ssr_on_same_surface(
     return abs(dot(position - pbr_input.world_position.xyz, pbr_input.N)) <= texel_width;
 }
 
+/// About 18°.
+const SSR_MIN_FACING_COSINE: f32 = 0.95;
+
+fn ssr_faces_same_way(ray: vec4<u32>, pbr_input: pbr_types::PbrInput) -> bool {
+    let normal = normalize(octahedral_decode(unpack2x16unorm(ray.x)) + pbr_input.V);
+    return dot(normal, pbr_input.N) >= SSR_MIN_FACING_COSINE;
+}
+
 /// Doesn't compare mirror directions, because on rippled water they differ everywhere.
 fn ssr_footprints_match(ray: vec4<u32>, pbr_input: pbr_types::PbrInput) -> bool {
     let normal = normalize(octahedral_decode(unpack2x16unorm(ray.x)) + pbr_input.V);
