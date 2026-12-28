@@ -48,7 +48,9 @@ struct ScreenSpaceReflectionsSettings {
 
 @group(2) @binding(9) var<uniform> ssr_settings: ScreenSpaceReflectionsSettings;
 
-@group(2) @binding(10) var ssr_tile_reach_squared: texture_2d<f32>;
+/// X is the squared distance that hits still reach at the tile. Y is the log2 of the least
+/// blur width of the hits in it and the adjacent tiles, before scaling by roughness.
+@group(2) @binding(10) var ssr_tile_reach: texture_2d<f32>;
 
 /// In trace texels. Must match `SSR_TILE_SIZE` in `prepare.rs`.
 const SSR_TILE_SIZE: i32 = 16;
@@ -154,7 +156,7 @@ fn ssr_traced_frag_coord(texel: vec2<i32>, ndc_depth: f32) -> vec4<f32> {
 }
 
 fn ssr_blur_reaches(texel: vec2<i32>) -> bool {
-    return textureLoad(ssr_tile_reach_squared, texel / SSR_TILE_SIZE, 0).x > 0.0;
+    return textureLoad(ssr_tile_reach, texel / SSR_TILE_SIZE, 0).x > 0.0;
 }
 
 /// Must match `SsrPyramid::new` in `prepare.rs`.

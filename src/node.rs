@@ -452,7 +452,7 @@ impl SsrView<'_> {
             (7, &blur.textures.reflection.all_mips),
             (8, &blur.textures.distance.all_mips),
             (9, self.settings.clone()),
-            (10, &blur.textures.tile_reach_squared),
+            (10, &blur.textures.tile_reach),
             (12, wide_hit),
             (13, wide_width),
         ))

@@ -23,6 +23,8 @@ import package::common::{
     ssr_pyramid_levels,
     ssr_settings,
     ssr_blur_reaches,
+    ssr_tile_reach,
+    SSR_TILE_SIZE,
     ssr_trace_texture,
     ssr_traced_frag_coord,
     SSR_MAX_PYRAMID_LEVELS,
@@ -71,6 +73,11 @@ const SSR_SAMPLE_SPACING: f32 = 1.0;
 const SSR_BLUR_EXTENT: f32 = 2.5;
 @if(!SSR_BLUR_WIDE)
 const SSR_BLUR_EXTENT: f32 = 2.0;
+
+/// The log2 of a blur width, relative to the level's. Above this, the level holds at most
+/// `exp(-2^3)`, 0.03%, of the lobe; see `lobe_share`.
+@if(!SSR_BLUR_FAR)
+const SSR_LEVEL_MAX_BLUR: f32 = 2.0;
 
 /// In texels of the level. Limits the number of samples at grazing angles.
 const SSR_MAX_BLUR_EXTENT: f32 = 32.0;
@@ -254,6 +261,14 @@ fn ssr_interpolate_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint)
 /// next to bright lights. Instead, it samples halfway between texels where the lobe is
 /// long, which also takes about 40% less time.
 fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32) -> SsrBlurLevel {
+    // The far blur's samples reach past the adjacent tiles.
+    @if(!SSR_BLUR_FAR) {
+        let tile = vec2<i32>(footprint.trace_uv * footprint.trace_size) / SSR_TILE_SIZE;
+        let least_blur = textureLoad(ssr_tile_reach, tile, 0).y + footprint.spread_log2;
+        if (least_blur >= f32(k) + SSR_LEVEL_MAX_BLUR) {
+            return SsrBlurLevel(vec4(0.0), 0.0, 1.0);
+        }
+    }
     let texel_size = exp2(f32(k));
     let depth_change = ssr_depth_tolerance(plane, k);
     let next_level = min(k + 1u, ssr_pyramid_levels() - 1u);

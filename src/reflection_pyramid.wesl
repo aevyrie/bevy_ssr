@@ -21,11 +21,17 @@ import package::common::{SSR_DEPTH_PRECISION, SSR_TILE_SIZE};
 @group(0) @binding(3) var distance_destination: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @if(FIRST_LEVEL)
-@group(0) @binding(5) var tile_destination: texture_storage_2d<r32float, write>;
+@group(0) @binding(5) var tile_destination: texture_storage_2d<rg32float, write>;
 
 /// The bits of positive floats sort like the floats themselves.
 @if(FIRST_LEVEL)
 var<workgroup> max_contact_distance_bits: atomic<u32>;
+@if(FIRST_LEVEL)
+var<workgroup> max_sharpness_bits: atomic<u32>;
+
+/// More than the log2 of any blur width, which makes the difference positive.
+@if(FIRST_LEVEL)
+const MAX_BLUR: f32 = 32.0;
 
 @if(FIRST_LEVEL)
 const WORKGROUP_SIZE: u32 = u32(SSR_TILE_SIZE) / 2u;
@@ -58,16 +64,23 @@ fn main(
     @if(FIRST_LEVEL) {
         let first = global_id.xy * 2u;
         var distance = 0.0;
+        var sharpness = 0.0;
         for (var i = 0u; i < 4u; i += 1u) {
-            distance = max(distance, textureLoad(distance_source, first + vec2(i & 1u, i >> 1u), 0).x);
+            let hit = textureLoad(distance_source, first + vec2(i & 1u, i >> 1u), 0);
+            distance = max(distance, hit.x);
+            if (hit.x > 0.0) {
+                sharpness = max(sharpness, MAX_BLUR - hit.z);
+            }
         }
         atomicMax(&max_contact_distance_bits, bitcast<u32>(distance));
+        atomicMax(&max_sharpness_bits, bitcast<u32>(sharpness));
         workgroupBarrier();
         if (local_index == 0u) {
             // The reach is 4 times the distance, chosen empirically: past that, the
             // blur changes a pixel by at most 1/255.
             let reach = 4.0 * bitcast<f32>(atomicLoad(&max_contact_distance_bits));
-            textureStore(tile_destination, workgroup_id.xy, vec4(reach * reach, 0.0, 0.0, 0.0));
+            let least_blur = MAX_BLUR - bitcast<f32>(atomicLoad(&max_sharpness_bits));
+            textureStore(tile_destination, workgroup_id.xy, vec4(reach * reach, least_blur, 0.0, 0.0));
         }
     }
 }

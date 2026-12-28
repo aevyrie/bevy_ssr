@@ -23,8 +23,8 @@ use bevy::{
 use crate::{
     ScreenSpaceReflectionsPipeline, ScreenSpaceReflectionsUniform,
     pipeline::{
-        SSR_BLUR_TEXTURE_FORMAT, SSR_TRACE_TEXTURE_FORMAT, SsrDepthPyramidPipelines,
-        SsrReflectionPyramidPipelines, SsrTilePipelines,
+        SSR_BLUR_TEXTURE_FORMAT, SSR_TILE_TEXTURE_FORMAT, SSR_TRACE_TEXTURE_FORMAT,
+        SsrDepthPyramidPipelines, SsrReflectionPyramidPipelines, SsrTilePipelines,
     },
 };
 
@@ -54,7 +54,7 @@ pub struct ViewScreenSpaceReflectionsBlurTextures {
     pub(crate) reflection: SsrPyramid,
     pub(crate) distance: SsrPyramid,
     pub(crate) bind_groups: Vec<BindGroup>,
-    pub(crate) tile_reach_squared: TextureView,
+    pub(crate) tile_reach: TextureView,
     pub(crate) tile_bind_groups: [BindGroup; 2],
     pub(crate) tile_count: Extent3d,
     /// See `SsrBlurOutput` in `blur.wesl`.
@@ -317,12 +317,12 @@ fn create_blur_textures(
     );
 
     let tile_count = div_ceil(trace_size, SSR_TILE_SIZE);
-    let [tile_max, tile_rows, tile_reach_squared] =
-        ["ssr_tile_max", "ssr_tile_rows", "ssr_tile_reach"].map(|label| {
+    let [tile_max, tile_rows, tile_reach] = ["ssr_tile_max", "ssr_tile_rows", "ssr_tile_reach"]
+        .map(|label| {
             create_view(
                 label,
                 tile_count,
-                TextureFormat::R32Float,
+                SSR_TILE_TEXTURE_FORMAT,
                 TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
             )
         });
@@ -359,15 +359,14 @@ fn create_blur_textures(
         .collect();
 
     let tile_layout = pipeline_cache.get_bind_group_layout(&tile_pipelines.layout);
-    let tile_bind_groups = [(&tile_max, &tile_rows), (&tile_rows, &tile_reach_squared)].map(
-        |(source, destination)| {
+    let tile_bind_groups =
+        [(&tile_max, &tile_rows), (&tile_rows, &tile_reach)].map(|(source, destination)| {
             render_device.create_bind_group(
                 "ssr_tile_bind_group",
                 &tile_layout,
                 &BindGroupEntries::sequential((source, destination)),
             )
-        },
-    );
+        });
 
     let mut create_blur_view = |label, size| {
         create_view(
@@ -395,7 +394,7 @@ fn create_blur_textures(
         reflection,
         distance,
         bind_groups,
-        tile_reach_squared,
+        tile_reach,
         tile_bind_groups,
         tile_count,
         blur,

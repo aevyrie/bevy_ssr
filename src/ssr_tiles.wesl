@@ -8,7 +8,7 @@
 import package::common::SSR_TILE_SIZE;
 
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var destination: texture_storage_2d<r32float, write>;
+@group(0) @binding(1) var destination: texture_storage_2d<rg32float, write>;
 
 /// A hit reaches a tile `(x, y)` texels away if `reach² - x² - y² > 0`. Each pass
 /// subtracts one axis's term, so the dilation is separable.
@@ -31,12 +31,17 @@ fn dilate(global_id: vec3<u32>, axis: vec2<i32>) {
         return;
     }
     var reach_squared = 0.0;
+    var least_blur = 1e9;
     let count = dot(size, axis);
     let own = dot(tile, axis);
     for (var i = 0; i < count; i += 1) {
         let neighbor = tile + (i - own) * axis;
         let gap = f32(max(abs(i - own) - 1, 0) * SSR_TILE_SIZE);
-        reach_squared = max(reach_squared, textureLoad(source, neighbor, 0).x - gap * gap);
+        let hits = textureLoad(source, neighbor, 0);
+        reach_squared = max(reach_squared, hits.x - gap * gap);
+        if (abs(i - own) <= 1) {
+            least_blur = min(least_blur, hits.y);
+        }
     }
-    textureStore(destination, global_id.xy, vec4(reach_squared, 0.0, 0.0, 0.0));
+    textureStore(destination, global_id.xy, vec4(reach_squared, least_blur, 0.0, 0.0));
 }

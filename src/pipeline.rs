@@ -54,6 +54,8 @@ pub(crate) const SSR_TRACE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba32
 
 pub(crate) const SSR_BLUR_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+pub(crate) const SSR_TILE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rg32Float;
+
 /// Identifies a specific configuration of the SSR pipeline shader.
 ///
 /// As a component of a view, this is the key of its composite pipeline.
@@ -497,7 +499,7 @@ pub(crate) fn init_ssr_reflection_pyramid_pipelines(
         BindGroupLayoutDescriptor::new("SSR reflection pyramid bind group layout", &layout_entries);
     let first_layout = BindGroupLayoutDescriptor::new(
         "SSR reflection pyramid first level bind group layout",
-        &layout_entries.extend_sequential((destination(TextureFormat::R32Float),)),
+        &layout_entries.extend_sequential((destination(SSR_TILE_TEXTURE_FORMAT),)),
     );
     let shader = load_embedded_asset!(asset_server.as_ref(), "reflection_pyramid.wesl");
     let first = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
@@ -534,7 +536,7 @@ pub(crate) fn init_ssr_tile_pipelines(
             (
                 binding_types::texture_2d(TextureSampleType::Float { filterable: false }),
                 binding_types::texture_storage_2d(
-                    TextureFormat::R32Float,
+                    SSR_TILE_TEXTURE_FORMAT,
                     StorageTextureAccess::WriteOnly,
                 ),
             ),
