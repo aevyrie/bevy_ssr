@@ -6,7 +6,7 @@ A standalone Bevy plugin for screen-space reflections (SSR), checked against pat
 runs on unmodified Bevy `main` and replaces Bevy's built-in SSR:
 
 - a Hi-Z depth pyramid for the ray march, which finds thin and distant objects that fixed steps miss;
-- tracing at full, half or quarter resolution (quarter by default);
+- tracing at full, half or quarter resolution (half by default);
 - an approximate mode, the default, that traces mirror rays and blurs them by the surface's roughness instead of tracing
   noisy random rays. With temporal antialiasing, it samples the previous frame, so reflections can show other
   reflections;
