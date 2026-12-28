@@ -222,12 +222,12 @@ pub enum ScreenSpaceReflectionsResolution {
     /// Trace one ray per pixel.
     Full,
     /// Trace one ray per 2×2 block of pixels.
-    #[default]
     Half,
     /// Trace one ray per 4×4 block of pixels.
     ///
     /// The edges of reflections are blockier than with [`Self::Half`], and
     /// objects thinner than a block can disappear from them.
+    #[default]
     Quarter,
 }
 
@@ -355,7 +355,7 @@ impl Default for ScreenSpaceReflections {
             linear_march_exponent: 1.0,
             edge_fadeout: 0.0..0.0,
             use_depth_pyramid: true,
-            resolution: ScreenSpaceReflectionsResolution::Half,
+            resolution: ScreenSpaceReflectionsResolution::Quarter,
             mode: ScreenSpaceReflectionsMode::Approximate,
         }
     }
