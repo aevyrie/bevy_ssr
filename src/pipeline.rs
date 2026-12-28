@@ -45,9 +45,9 @@ pub struct ScreenSpaceReflectionsPipelineId(pub CachedRenderPipelineId);
 #[derive(Component, Deref, DerefMut)]
 pub struct ScreenSpaceReflectionsTracePipelineId(pub CachedRenderPipelineId);
 
-/// Of the `BlurFar`, `BlurWide` and `Blur` passes.
+/// Of the `TraceRough`, `BlurFar`, `BlurWide` and `Blur` passes.
 #[derive(Component, Deref, DerefMut)]
-pub struct ScreenSpaceReflectionsBlurPipelineIds(pub [CachedRenderPipelineId; 3]);
+pub struct ScreenSpaceReflectionsBlurPipelineIds(pub [CachedRenderPipelineId; 4]);
 
 /// See the fragment shader in `trace.wesl` for the layout.
 pub(crate) const SSR_TRACE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
@@ -70,6 +70,8 @@ pub struct ScreenSpaceReflectionsPipelineKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenSpaceReflectionsPass {
+    /// Rays from rough surfaces, at half the trace resolution.
+    TraceRough,
     Trace,
     /// Mip levels 2 and up.
     BlurFar,
@@ -86,6 +88,11 @@ impl ScreenSpaceReflectionsPipelineKey {
             ScreenSpaceReflectionsPass::Trace | ScreenSpaceReflectionsPass::Composite => {
                 Self { pass, ..self }
             }
+            ScreenSpaceReflectionsPass::TraceRough => Self {
+                pass,
+                sample_history: false,
+                ..self
+            },
             // Avoid compiling duplicate pipelines.
             ScreenSpaceReflectionsPass::BlurFar
             | ScreenSpaceReflectionsPass::BlurWide
@@ -111,9 +118,12 @@ impl ScreenSpaceReflectionsPipelineKey {
             ScreenSpaceReflectionsPass::Composite if self.separate_trace_pass => {
                 SsrBindings::CompositeStochastic
             }
-            ScreenSpaceReflectionsPass::Trace | ScreenSpaceReflectionsPass::Composite => {
-                SsrBindings::Trace { sample_history }
+            ScreenSpaceReflectionsPass::Trace if self.approximate => {
+                SsrBindings::TraceApproximate { sample_history }
             }
+            ScreenSpaceReflectionsPass::TraceRough
+            | ScreenSpaceReflectionsPass::Trace
+            | ScreenSpaceReflectionsPass::Composite => SsrBindings::Trace,
         }
     }
 }
@@ -122,7 +132,8 @@ impl ScreenSpaceReflectionsPipelineKey {
 /// textures per shader stage.
 #[derive(Clone, Copy)]
 pub(crate) enum SsrBindings {
-    Trace { sample_history: bool },
+    Trace,
+    TraceApproximate { sample_history: bool },
     Blur,
     CompositeApproximate { sample_history: bool },
     CompositeStochastic,
@@ -130,7 +141,8 @@ pub(crate) enum SsrBindings {
 
 struct SsrBindGroupLayouts {
     trace: BindGroupLayoutDescriptor,
-    trace_history: BindGroupLayoutDescriptor,
+    trace_approximate: BindGroupLayoutDescriptor,
+    trace_approximate_history: BindGroupLayoutDescriptor,
     blur: BindGroupLayoutDescriptor,
     composite_approximate: BindGroupLayoutDescriptor,
     composite_approximate_history: BindGroupLayoutDescriptor,
@@ -174,6 +186,9 @@ impl SsrBindGroupLayouts {
                 settings,
             ),
         );
+        let trace_layout =
+            BindGroupLayoutDescriptor::new("ssr_trace_bind_group_layout", &trace_entries);
+        let trace_approximate_entries = trace_entries.extend_with_indices((trace,));
         let blur_entries = BindGroupLayoutEntries::with_indices(
             ShaderStages::FRAGMENT,
             (
@@ -209,10 +224,14 @@ impl SsrBindGroupLayouts {
         );
 
         Self {
-            trace: BindGroupLayoutDescriptor::new("ssr_trace_bind_group_layout", &trace_entries),
-            trace_history: BindGroupLayoutDescriptor::new(
-                "ssr_trace_history_bind_group_layout",
-                &trace_entries.extend_with_indices((history,)),
+            trace: trace_layout,
+            trace_approximate: BindGroupLayoutDescriptor::new(
+                "ssr_trace_approximate_bind_group_layout",
+                &trace_approximate_entries,
+            ),
+            trace_approximate_history: BindGroupLayoutDescriptor::new(
+                "ssr_trace_approximate_history_bind_group_layout",
+                &trace_approximate_entries.extend_with_indices((history,)),
             ),
             blur: BindGroupLayoutDescriptor::new("ssr_blur_bind_group_layout", &blur_entries),
             composite_approximate: BindGroupLayoutDescriptor::new(
@@ -232,12 +251,13 @@ impl SsrBindGroupLayouts {
 
     fn get(&self, bindings: SsrBindings) -> &BindGroupLayoutDescriptor {
         match bindings {
-            SsrBindings::Trace {
+            SsrBindings::Trace => &self.trace,
+            SsrBindings::TraceApproximate {
                 sample_history: false,
-            } => &self.trace,
-            SsrBindings::Trace {
+            } => &self.trace_approximate,
+            SsrBindings::TraceApproximate {
                 sample_history: true,
-            } => &self.trace_history,
+            } => &self.trace_approximate_history,
             SsrBindings::Blur => &self.blur,
             SsrBindings::CompositeApproximate {
                 sample_history: false,
@@ -601,6 +621,7 @@ pub fn prepare_ssr_pipelines(
 
         if key.approximate {
             let blur_pipeline_ids = [
+                ScreenSpaceReflectionsPass::TraceRough,
                 ScreenSpaceReflectionsPass::BlurFar,
                 ScreenSpaceReflectionsPass::BlurWide,
                 ScreenSpaceReflectionsPass::Blur,
@@ -681,8 +702,11 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
             shader_defs.push("SSR_APPROXIMATE".into());
         }
 
-        if key.separate_trace_pass && key.pass != ScreenSpaceReflectionsPass::Trace {
-            shader_defs.push("SSR_READ_TRACE".into());
+        match key.pass {
+            ScreenSpaceReflectionsPass::TraceRough => shader_defs.push("SSR_TRACE_ROUGH".into()),
+            ScreenSpaceReflectionsPass::Trace => {}
+            _ if key.separate_trace_pass => shader_defs.push("SSR_READ_TRACE".into()),
+            _ => {}
         }
         if matches!(
             key.pass,
@@ -713,6 +737,9 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
         shader_defs.push("STANDARD_MATERIAL_CLEARCOAT".into());
 
         let (label, shader) = match key.pass {
+            ScreenSpaceReflectionsPass::TraceRough => {
+                ("SSR rough trace pipeline", &self.trace_shader)
+            }
             ScreenSpaceReflectionsPass::Trace => ("SSR trace pipeline", &self.trace_shader),
             ScreenSpaceReflectionsPass::BlurFar => ("SSR far blur pipeline", &self.blur_shader),
             ScreenSpaceReflectionsPass::BlurWide => ("SSR wide blur pipeline", &self.blur_shader),
@@ -733,7 +760,9 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
                         SSR_BLUR_TEXTURE_FORMAT,
                         SSR_BLUR_TEXTURE_FORMAT,
                     ],
-                    ScreenSpaceReflectionsPass::Trace => vec![SSR_TRACE_TEXTURE_FORMAT],
+                    ScreenSpaceReflectionsPass::TraceRough | ScreenSpaceReflectionsPass::Trace => {
+                        vec![SSR_TRACE_TEXTURE_FORMAT]
+                    }
                     ScreenSpaceReflectionsPass::BlurFar | ScreenSpaceReflectionsPass::BlurWide => {
                         vec![SSR_BLUR_TEXTURE_FORMAT; 2]
                     }

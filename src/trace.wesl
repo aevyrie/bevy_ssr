@@ -34,10 +34,12 @@ import package::common::{
     ssr_plane_depth,
     ssr_settings,
     ssr_trace_texel_to_pixel,
+    ssr_trace_texture,
     ssr_uv_to_depth_texel,
     ssr_view_z,
     ssr_world_position,
     MAX_HALF_FLOAT,
+    SSR_DEPTH_PRECISION,
     SSR_MIN_DEPTH,
 };
 import package::lobe::{
@@ -46,6 +48,7 @@ import package::lobe::{
     ssr_lobe_sigma,
     ssr_long_axis,
     ssr_pack_surface,
+    ssr_rays_match,
     SsrLobe,
     SSR_BLUR_PER_SIGMA,
 };
@@ -57,7 +60,7 @@ import package::ray::{
     ssr_raymarch,
     ssr_sample_ray,
 };
-import package::raymarch::is_orthographic;
+import package::raymarch::{is_orthographic, DepthRayMarchResult};
 
 /// Each texel stores the ray rather than the reflected color, so that nearby
 /// pixels can reweight it by their own BRDF:
@@ -84,7 +87,15 @@ struct ApproximateTraceOutput {
     @location(2) distance_level_0: vec4<f32>,
 }
 
-@if(SSR_APPROXIMATE)
+/// Like above, except that Y is the texture coordinates of the hit, or 0 for a miss.
+@if(SSR_TRACE_ROUGH)
+@fragment
+fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<u32> {
+    let traced = ssr_trace(in);
+    return vec4(traced.ray.x, select(0u, pack2x16unorm(traced.hit_uv), traced.hit), traced.ray.zw);
+}
+
+@if(SSR_APPROXIMATE && !SSR_TRACE_ROUGH)
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> ApproximateTraceOutput {
     let traced = ssr_trace(in);
@@ -121,7 +132,9 @@ struct SsrTraceResult {
 fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
     let not_traced = SsrTraceResult();
 
-    let pixel = vec2<f32>(ssr_trace_texel_to_pixel(vec2<i32>(in.position.xy))) + 0.5;
+    var texel = vec2<i32>(in.position.xy);
+    @if(SSR_TRACE_ROUGH) { texel *= 2; }
+    let pixel = vec2<f32>(ssr_trace_texel_to_pixel(texel)) + 0.5;
     if any(pixel < view.main_pass_viewport.xy) ||
         any(pixel >= view.main_pass_viewport.xy + view.main_pass_viewport.zw) {
         return not_traced;
@@ -147,10 +160,25 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
         return not_traced;
     }
 
+    @if(SSR_TRACE_ROUGH) {
+        if (!ssr_traces_fewer_rays(pbr_input.material.perceptual_roughness)) {
+            return not_traced;
+        }
+    }
+
     // Index the noise by trace texel rather than by pixel, so that neighboring
     // rays form a blue noise pattern.
     let ray = ssr_sample_ray(pbr_input, in.position.xy);
-    let result = ssr_raymarch(ray.R, pbr_input.world_position.xyz, pbr_input.N, ray.jitter, 0.0);
+    var result: DepthRayMarchResult;
+    var reused = false;
+    @if(SSR_APPROXIMATE && !SSR_TRACE_ROUGH) {
+        if (ssr_traces_fewer_rays(pbr_input.material.perceptual_roughness)) {
+            reused = ssr_reuse_rough_rays(texel, pbr_input, &result);
+        }
+    }
+    if (!reused) {
+        result = ssr_raymarch(ray.R, pbr_input.world_position.xyz, pbr_input.N, ray.jitter, 0.0);
+    }
     var hit_distance = -1.0;
     if (result.hit) {
         hit_distance = distance(ssr_world_position(result.hit_uv), pbr_input.world_position.xyz);
@@ -166,6 +194,7 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
     );
     @if(SSR_APPROXIMATE) {
         var lobe = ssr_flat_lobe(ssr_long_axis(pbr_input.N, pbr_input.V));
+        @if(!SSR_TRACE_ROUGH)
         if (result.hit) {
             lobe = ssr_curved_lobe(lobe, vec2<i32>(pixel), pbr_input, frag_coord.z, ray.R, hit_distance);
             // Excludes roughness, since each pixel applies its own.
@@ -180,6 +209,71 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
         traced.ray.z = ssr_pack_surface(pbr_input.material.perceptual_roughness, lobe);
     }
     return traced;
+}
+
+/// Rougher surfaces blur their reflections enough to hide the lower resolution.
+const SSR_ROUGH_TRACE_START: f32 = 0.25;
+
+/// At quarter resolution, tracing even fewer rays made reflections less accurate.
+@if(SSR_APPROXIMATE)
+fn ssr_traces_fewer_rays(perceptual_roughness: f32) -> bool {
+    return perceptual_roughness >= SSR_ROUGH_TRACE_START && ssr_settings.trace_block_size <= 2u;
+}
+
+/// Returns false if the rays around this texel are too different to interpolate.
+///
+/// Interpolating the distances to the hits instead left bright specks around objects.
+@if(SSR_APPROXIMATE && !SSR_TRACE_ROUGH)
+fn ssr_reuse_rough_rays(
+    texel: vec2<i32>,
+    pbr_input: pbr_types::PbrInput,
+    result: ptr<function, DepthRayMarchResult>,
+) -> bool {
+    let first = texel / 2;
+    let between = texel & vec2(1);
+    if (any(first + between >= vec2<i32>(textureDimensions(ssr_trace_texture)))) {
+        return false;
+    }
+    var hit_uv = vec2(0.0);
+    var depth = 0.0;
+    var nearest = 0.0;
+    var furthest = 1e9;
+    var hits = 0;
+    for (var y = 0; y <= between.y; y += 1) {
+        for (var x = 0; x <= between.x; x += 1) {
+            let rough_texel = first + vec2(x, y);
+            let ray = textureLoad(ssr_trace_texture, rough_texel, 0);
+            if (!ssr_rays_match(2 * rough_texel, ray, pbr_input)) {
+                return false;
+            }
+            if (ray.y != 0u) {
+                let ray_hit_uv = unpack2x16unorm(ray.y);
+                let ray_depth = textureLoad(depth_prepass_texture, ssr_uv_to_depth_texel(ray_hit_uv), 0);
+                hit_uv += ray_hit_uv;
+                depth += ray_depth;
+                nearest = max(nearest, ray_depth);
+                furthest = min(furthest, ray_depth);
+                hits += 1;
+            }
+        }
+    }
+    if (hits == 0) {
+        return true;
+    }
+    let count = (1 + between.x) * (1 + between.y);
+    if (hits < count) {
+        return false;
+    }
+    hit_uv /= f32(count);
+    depth /= f32(count);
+    // Depth is linear across a plane, so a different one belongs to another object.
+    let hit_depth = textureLoad(depth_prepass_texture, ssr_uv_to_depth_texel(hit_uv), 0);
+    if (abs(hit_depth - depth) > 0.25 * (nearest - furthest) + SSR_DEPTH_PRECISION * depth) {
+        return false;
+    }
+    (*result).hit = true;
+    (*result).hit_uv = hit_uv;
+    return true;
 }
 
 struct SsrNeighbor {

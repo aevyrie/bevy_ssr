@@ -62,6 +62,7 @@ pub struct ViewScreenSpaceReflectionsBlurTextures {
     /// See `SsrBlurWideOutput` in `blur.wesl`.
     pub(crate) blur_wide: [TextureView; 2],
     pub(crate) blur_far: [TextureView; 2],
+    pub(crate) rough_trace: TextureView,
 }
 
 pub(crate) struct SsrPyramid {
@@ -308,6 +309,13 @@ fn create_blur_textures(
         texture_cache.get(render_device, descriptor).default_view
     };
 
+    let rough_trace = create_view(
+        "ssr_rough_trace",
+        div_ceil(trace_size, 2),
+        SSR_TRACE_TEXTURE_FORMAT,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+    );
+
     let tile_count = div_ceil(trace_size, SSR_TILE_SIZE);
     let [tile_max, tile_rows, tile_reach_squared] =
         ["ssr_tile_max", "ssr_tile_rows", "ssr_tile_reach"].map(|label| {
@@ -393,6 +401,7 @@ fn create_blur_textures(
         blur,
         blur_wide,
         blur_far,
+        rough_trace,
     }
 }
 

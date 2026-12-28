@@ -232,11 +232,15 @@ fn ssr_lobe_reach(hit_distance: f32, view_z: f32) -> f32 {
 }
 
 fn ssr_reflects_alike(texel: vec2<i32>, ray: vec4<u32>, pbr_input: pbr_types::PbrInput) -> bool {
+    return abs(unpack4x8unorm(ray.z).x - pbr_input.material.perceptual_roughness) <= 0.01
+        && ssr_rays_match(texel, ray, pbr_input);
+}
+
+fn ssr_rays_match(texel: vec2<i32>, ray: vec4<u32>, pbr_input: pbr_types::PbrInput) -> bool {
     let roughness = pbr_input.material.perceptual_roughness;
     // Interpolation is accurate while the directions differ by much less than the
     // width of the lobe.
     let most_angle = 0.01 + 0.25 * roughness * roughness;
     return ssr_on_same_surface(texel, ray, pbr_input)
-        && abs(unpack4x8unorm(ray.z).x - roughness) <= 0.01
         && distance(octahedral_decode(unpack2x16unorm(ray.x)), reflect(-pbr_input.V, pbr_input.N)) <= most_angle;
 }
