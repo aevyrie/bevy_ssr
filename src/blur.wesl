@@ -351,6 +351,14 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
                 reflection += fill_part * textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(next_level));
                 distance_sample += fill_part * fill;
             }
+            // Floor hidden behind a nearer object mostly reflects what's behind the object, so use the
+            // environment map. Dropping it leaves a vertical edge above the object's sides. The finer
+            // levels flicker with this.
+            @if(SSR_BLUR_FAR) {
+                if (t * footprint.cos_axis_to_incidence < 0.0) {
+                    distance_sample.y = max(distance_sample.y, traced_fraction);
+                }
+            }
         }
         traced += weight * distance_sample.y;
         miss += weight * max(distance_sample.y - reflection.a, 0.0);
