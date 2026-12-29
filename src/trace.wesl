@@ -276,9 +276,6 @@ fn ssr_reuse_rough_rays(
     return true;
 }
 
-/// Relative to level 0's own blur.
-const SSR_MIN_CURVED_BLUR: f32 = 4.0;
-
 struct SsrNeighbor {
     pixel: vec2<i32>,
     depth: f32,
@@ -358,10 +355,11 @@ fn ssr_curved_lobe(
         to_screen * flat_lobe.axis / area,
         to_screen * vec2(-flat_lobe.axis.y, flat_lobe.axis.x) * flat_lobe.aspect / area,
     );
-    // Rays are too sparse to resolve a narrower lobe, and thin curved parts would flicker.
+    // Rays are too sparse to resolve anything narrower than level 0's own blur.
+    // Below that, minified reflections would alias into dots.
     let flat_width = SSR_BLUR_PER_SIGMA * flat_lobe.aspect
         * ssr_lobe_sigma(hit_distance, ssr_view_z(depth), pbr_input.material.perceptual_roughness);
-    let min_width = min(flat_lobe.aspect / max(flat_width / SSR_MIN_CURVED_BLUR, 1.0), ellipse.length);
+    let min_width = min(flat_lobe.aspect / max(flat_width, 1.0), ellipse.length);
     let lobe_width = clamp(ellipse.width, min_width, max(flat_lobe.aspect, min_width));
     // The number of samples grows with the anisotropy, so limit it to 4:1, or to the flat
     // surface's if that's higher.

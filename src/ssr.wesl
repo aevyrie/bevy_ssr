@@ -73,6 +73,9 @@ const SSR_DETAIL_MIN_VISIBLE: f32 = 0.1;
 /// Tracing rays for rubber and plastic too costs more, and flickers just as much.
 const SSR_OWN_RAY_MIN_ALBEDO: f32 = 0.1;
 
+/// A single ray is too sharp for rougher surfaces, and draws lines along their edges.
+const SSR_EDGE_RAY_MAX_ROUGHNESS: f32 = 0.3;
+
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // Copy pixels outside this viewport because the texture swap replaces the full target.
@@ -196,6 +199,28 @@ fn trace_ssr(R: vec3<f32>, P: vec3<f32>, N: vec3<f32>, jitter: f32) -> vec4<f32>
     return vec4(ssr_sample_color(result.hit_uv), 1.0);
 }
 
+/// Too few of the rays near edges and thin parts start on the same surface as the pixel, so
+/// interpolating them flickers.
+@if(SSR_READ_TRACE && SSR_APPROXIMATE)
+fn ssr_needs_own_ray(first: vec2<i32>, pbr_input: pbr_types::PbrInput) -> bool {
+    let last = vec2<i32>(textureDimensions(ssr_trace_texture)) - 1;
+    // The corners of the 4x4 texels around the pixel.
+    var is_other: vec4<bool>;
+    for (var i = 0; i < 4; i += 1) {
+        let texel = clamp(first + 3 * vec2(i & 1, i >> 1u) - 1, vec2(0), last);
+        let ray = textureLoad(ssr_trace_texture, texel, 0);
+        is_other[i] = ray.w == 0u
+            || !ssr_on_same_surface(texel, ray, pbr_input)
+            || !ssr_footprints_match(ray, pbr_input)
+            || !ssr_faces_same_way(ray, pbr_input);
+    }
+    if (pbr_input.material.perceptual_roughness <= SSR_EDGE_RAY_MAX_ROUGHNESS) {
+        return any(is_other);
+    }
+    let is_thin = (is_other.x && is_other.w) || (is_other.y && is_other.z);
+    return is_thin;
+}
+
 struct SsrInterpolatedRays {
     hit_distance: f32,
     hit_fraction: f32,
@@ -203,7 +228,6 @@ struct SsrInterpolatedRays {
     /// The sum is 1 if all of the texels match the pixel.
     weights: vec4<f32>,
     total_weight: f32,
-    any_match: bool,
 }
 
 @if(SSR_READ_TRACE && SSR_APPROXIMATE)
@@ -229,8 +253,7 @@ fn ssr_interpolate_rays(
         if (weight == 0.0 || ray.w == 0u) {
             continue;
         }
-        let on_same_surface = is_smooth || ssr_on_same_surface(texel, ray, pbr_input);
-        weight *= select(SSR_OTHER_SURFACE_WEIGHT, 1.0, on_same_surface);
+        weight *= select(SSR_OTHER_SURFACE_WEIGHT, 1.0, is_smooth || ssr_on_same_surface(texel, ray, pbr_input));
         traced_weight += weight;
         let hit_distance = bitcast<f32>(ray.y);
         if (hit_distance >= 0.0) {
@@ -238,11 +261,9 @@ fn ssr_interpolate_rays(
             rays.hit_distance += weight * hit_distance;
             width_scale += weight * ssr_unpack_lobe(ray.z, long_axis).width_scale;
         }
-        let footprints_match = is_smooth || ssr_footprints_match(ray, pbr_input);
-        rays.weights[i] = weight * select(SSR_OTHER_FOOTPRINT_WEIGHT, 1.0, footprints_match);
+        rays.weights[i] = weight
+            * select(SSR_OTHER_FOOTPRINT_WEIGHT, 1.0, is_smooth || ssr_footprints_match(ray, pbr_input));
         rays.total_weight += rays.weights[i];
-        rays.any_match = rays.any_match
-            || (on_same_surface && footprints_match && (is_smooth || ssr_faces_same_way(ray, pbr_input)));
     }
     if (hit_weight > 0.0) {
         rays.hit_distance /= hit_weight;
@@ -277,9 +298,7 @@ fn approximate_ssr(
     if (rays.total_weight == 0.0) {
         return vec4(0.0);
     }
-    // Parts narrower than the space between rays would flicker between the reflections of
-    // the parts around them.
-    if (is_reflective && !rays.any_match) {
+    if (is_reflective && ssr_needs_own_ray(first, pbr_input)) {
         return ssr_resolve_mirror(pbr_input, 0.0, 0.0);
     }
     var near = vec4(0.0);
