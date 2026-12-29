@@ -73,6 +73,9 @@ const SSR_MIRROR_START: f32 = 0.1;
 /// The lobe gradually widens up to here, to hide the transition.
 const SSR_MIRROR_END: f32 = 0.2;
 
+/// Larger than the part of a lobe that it's added to; see `SsrBlurOutput`.
+const SSR_OWN_RAY_FLAG: f32 = 2.0;
+
 /// Keeps a single bright pixel from dominating an average.
 fn ssr_brightness_weight(color: vec3<f32>) -> f32 {
     return 1.0 / (1.0 + max(max(color.r, color.g), color.b));

@@ -29,12 +29,12 @@ import package::common::{
     ssr_trace_coord,
     ssr_trace_texture,
     SSR_MIRROR_END,
+    SSR_OWN_RAY_FLAG,
 };
 import package::lobe::{
     SSR_DETAIL_MIN_PART,
     ssr_reflects_alike,
     lobe_share,
-    ssr_faces_same_way,
     ssr_flat_lobe,
     ssr_footprint,
     ssr_footprints_match,
@@ -72,9 +72,6 @@ const SSR_DETAIL_MIN_VISIBLE: f32 = 0.1;
 
 /// Tracing rays for rubber and plastic too costs more, and flickers just as much.
 const SSR_OWN_RAY_MIN_ALBEDO: f32 = 0.1;
-
-/// A single ray is too sharp for rougher surfaces, and draws lines along their edges.
-const SSR_EDGE_RAY_MAX_ROUGHNESS: f32 = 0.3;
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
@@ -157,11 +154,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
     @if(SSR_READ_TRACE && SSR_APPROXIMATE) {
-        let signed_near_parts = textureGather(3, ssr_blur_environment, color_sampler, blur_uv);
-        let is_smooth = signed_near_parts.w > 0.0 && ssr_first_ray_matches(frag_coord, pbr_input);
+        let packed_near_parts = textureGather(3, ssr_blur_environment, color_sampler, blur_uv);
+        let is_smooth = packed_near_parts.w > 0.0 && ssr_first_ray_matches(frag_coord, pbr_input);
         let is_reflective = any(albedo >= vec3(SSR_OWN_RAY_MIN_ALBEDO));
         reflection = approximate_ssr(
-            frag_coord, pbr_input, blur_uv, blurred, signed_near_parts, is_smooth, is_reflective);
+            frag_coord, pbr_input, blur_uv, blurred, packed_near_parts, is_smooth, is_reflective);
         // Small lights are too sharp to interpolate on nearly mirror-like surfaces.
         @if(ENVIRONMENT_MAP) {
             if (is_smooth && perceptual_roughness >= SSR_MIRROR_END) {
@@ -197,28 +194,6 @@ fn trace_ssr(R: vec3<f32>, P: vec3<f32>, N: vec3<f32>, jitter: f32) -> vec4<f32>
         return vec4(0.0);
     }
     return vec4(ssr_sample_color(result.hit_uv), 1.0);
-}
-
-/// Too few of the rays near edges and thin parts start on the same surface as the pixel, so
-/// interpolating them flickers.
-@if(SSR_READ_TRACE && SSR_APPROXIMATE)
-fn ssr_needs_own_ray(first: vec2<i32>, pbr_input: pbr_types::PbrInput) -> bool {
-    let last = vec2<i32>(textureDimensions(ssr_trace_texture)) - 1;
-    // The corners of the 4x4 texels around the pixel.
-    var is_other: vec4<bool>;
-    for (var i = 0; i < 4; i += 1) {
-        let texel = clamp(first + 3 * vec2(i & 1, i >> 1u) - 1, vec2(0), last);
-        let ray = textureLoad(ssr_trace_texture, texel, 0);
-        is_other[i] = ray.w == 0u
-            || !ssr_on_same_surface(texel, ray, pbr_input)
-            || !ssr_footprints_match(ray, pbr_input)
-            || !ssr_faces_same_way(ray, pbr_input);
-    }
-    if (pbr_input.material.perceptual_roughness <= SSR_EDGE_RAY_MAX_ROUGHNESS) {
-        return any(is_other);
-    }
-    let is_thin = (is_other.x && is_other.w) || (is_other.y && is_other.z);
-    return is_thin;
 }
 
 struct SsrInterpolatedRays {
@@ -279,16 +254,47 @@ fn approximate_ssr(
     pbr_input: pbr_types::PbrInput,
     blur_uv: vec2<f32>,
     blurred: vec4<f32>,
-    signed_near_parts: vec4<f32>,
+    packed_near_parts: vec4<f32>,
     is_smooth: bool,
     is_reflective: bool,
+) -> vec4<f32> {
+    let needs_own_ray = abs(packed_near_parts) >= vec4(SSR_OWN_RAY_FLAG);
+    var own_weight = 0.0;
+    if (is_reflective) {
+        // Switching between the two would leave blocky edges that flicker in motion.
+        let blend = fract(ssr_trace_coord(frag_coord.xy));
+        let own = select(vec4(0.0), vec4(1.0), needs_own_ray);
+        own_weight = mix(mix(own.w, own.z, blend.x), mix(own.x, own.y, blend.x), blend.y);
+    }
+    if (own_weight >= 0.999) {
+        return ssr_resolve_mirror(pbr_input, 0.0, 0.0);
+    }
+    let near_parts = abs(packed_near_parts) - select(vec4(0.0), vec4(SSR_OWN_RAY_FLAG), needs_own_ray);
+    let interpolated = ssr_interpolate_blur(frag_coord, pbr_input, blur_uv, blurred, near_parts, is_smooth);
+    if (own_weight <= 0.001) {
+        return interpolated;
+    }
+    return mix(interpolated, ssr_resolve_mirror(pbr_input, 0.0, 0.0), own_weight);
+}
+
+@if(SSR_READ_TRACE && SSR_APPROXIMATE)
+fn ssr_interpolate_blur(
+    frag_coord: vec4<f32>,
+    pbr_input: pbr_types::PbrInput,
+    blur_uv: vec2<f32>,
+    blurred: vec4<f32>,
+    near_parts: vec4<f32>,
+    is_smooth: bool,
 ) -> vec4<f32> {
     let trace_coord = ssr_trace_coord(frag_coord.xy);
     let first = vec2<i32>(floor(trace_coord));
     let blend = fract(trace_coord);
     if (is_smooth) {
-        let parts = abs(signed_near_parts);
-        let near_part = mix(mix(parts.w, parts.z, blend.x), mix(parts.x, parts.y, blend.x), blend.y);
+        let near_part = mix(
+            mix(near_parts.w, near_parts.z, blend.x),
+            mix(near_parts.x, near_parts.y, blend.x),
+            blend.y,
+        );
         if (near_part <= SSR_DETAIL_MIN_PART) {
             return blurred;
         }
@@ -297,9 +303,6 @@ fn approximate_ssr(
     let rays = ssr_interpolate_rays(first, blend, pbr_input, is_smooth);
     if (rays.total_weight == 0.0) {
         return vec4(0.0);
-    }
-    if (is_reflective && ssr_needs_own_ray(first, pbr_input)) {
-        return ssr_resolve_mirror(pbr_input, 0.0, 0.0);
     }
     var near = vec4(0.0);
     var all = vec4(0.0);
