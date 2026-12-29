@@ -504,7 +504,7 @@ fn spawn_buttons(commands: &mut Commands, app_settings: &AppSettings) {
                     (ScreenSpaceReflectionsResolution::Half, "Half"),
                     (ScreenSpaceReflectionsResolution::Quarter, "Quarter"),
                 ],
-                1,
+                2,
             )
             --
             @feathers_option_buttons(
