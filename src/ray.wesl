@@ -232,7 +232,8 @@ fn ssr_is_self_intersection(hit_uv: vec2<f32>, R: vec3<f32>, P: vec3<f32>, N: ve
     let ray_height = distance(ssr_world_position(hit_uv), P) * dot(R, N);
     // The depth is only exact at the texel's center.
     let surface_height = dot(ssr_world_position(center_uv) - P, N);
-    // Self-intersections are at a height near 0, and real hits at the ray's height or above.
+    // Self-intersections are at a height of about 0 or less, and real hits at the ray's
+    // height or above.
     return surface_height < 0.25 * ray_height;
 }
 
