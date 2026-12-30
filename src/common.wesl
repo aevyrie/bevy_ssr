@@ -166,7 +166,7 @@ fn ssr_pyramid_levels() -> u32 {
     return min(firstLeadingBit(max(size.x, size.y)) + 1u, SSR_MAX_PYRAMID_LEVELS);
 }
 
-/// Forward-rendered pixels only have the clear color, which is 0 in RGB.
+/// Forward-rendered pixels only have the clear color, which is (0, 0, 0, 1).
 fn ssr_has_gbuffer(gbuffer: vec4<u32>) -> bool {
     return any(gbuffer.rgb != vec3(0u));
 }

@@ -27,8 +27,7 @@ fn is_orthographic() -> bool {
     return view.clip_from_view[3].w == 1.0;
 }
 
-/// Like `-depth_ndc_to_view_z`, up to a scale and offset.
-fn ndc_to_march_depth(ndc_depth: f32) -> f32 {
+fn ndc_to_scaled_linear_z(ndc_depth: f32) -> f32 {
     if (is_orthographic()) {
         // Starts at 1, not 0, so that the march's relative bias also works at the near plane.
         return 2.0 - ndc_depth;
@@ -38,7 +37,7 @@ fn ndc_to_march_depth(ndc_depth: f32) -> f32 {
     return 1.0 / max(ndc_depth, 1e-20);
 }
 
-fn march_depth_per_unit() -> f32 {
+fn scaled_linear_z_per_unit() -> f32 {
     if (is_orthographic()) {
         return view.clip_from_view[2][2];
     }
@@ -299,7 +298,7 @@ fn depth_raymarch_distance_fn_evaluate(
 ) -> DistanceWithPenetration {
     let interp_uv = ndc_to_depth_uv(ray_point_cs.xy);
 
-    let ray_depth = ndc_to_march_depth(ray_point_cs.z);
+    let ray_depth = ndc_to_scaled_linear_z(ray_point_cs.z);
 
     // We're using both point-sampled and bilinear-filtered values from the depth buffer.
     //
@@ -323,8 +322,8 @@ fn depth_raymarch_distance_fn_evaluate(
     // * The false occlusions due to duplo land are rejected because the ray stays above the smooth surface.
     // * The shrink-wrap surface is no longer continuous, so it's possible for rays to miss it.
 
-    let linear_depth = ndc_to_march_depth(depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size));
-    let unfiltered_depth = ndc_to_march_depth(depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size));
+    let linear_depth = ndc_to_scaled_linear_z(depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size));
+    let unfiltered_depth = ndc_to_scaled_linear_z(depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size));
 
     var max_depth: f32;
     var min_depth: f32;
@@ -567,7 +566,7 @@ fn depth_ray_march_march_linear_impl(
         min(i32((*raymarch).linear_steps), i32(floor(length(ray_len_px) / f32(min_px_per_step))))
     );
 
-    let linear_z_to_scaled_linear_z = march_depth_per_unit();
+    let linear_z_to_scaled_linear_z = scaled_linear_z_per_unit();
     let depth_thickness = (*raymarch).depth_thickness_linear_z * linear_z_to_scaled_linear_z;
 
     var distance_fn: DepthRaymarchDistanceFn;
