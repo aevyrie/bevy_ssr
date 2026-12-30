@@ -337,9 +337,9 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
             let position = footprint.trace_uv * level_size;
             let major = select(1u, 0u, abs(step.x) > abs(step.y));
             spacing = 2.0 / abs(step[major]);
-            // Samples further apart than a texel blur more: each weight covers
-            // `spacing` texels, whose variance is spacing² / 12.
-            along_sigma = sqrt(max(along_variance - (spacing * spacing - 1.0) / 12.0, 0.25));
+            // Texels further apart than 1 along the axis blur more: each weight covers
+            // `spacing / 2`, whose variance is spacing² / 48.
+            along_sigma = sqrt(max(along_variance - (0.25 * spacing * spacing - 1.0) / 12.0, 0.25));
             let pairs = clamp(i32(ceil(SSR_BLUR_EXTENT * along_sigma / spacing)), 1, i32(SSR_MAX_BLUR_EXTENT / spacing));
             tap_count = 2 * pairs + 1;
             first_t = (round(position[major]) - position[major]) / step[major] - f32(pairs) * spacing;
@@ -353,6 +353,13 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
         if (between_texels) { t = first_t + f32(i) * spacing; }
         let span = gaussian_cdf((vec2(t) + vec2(-0.5, 0.5) * spacing) / along_sigma);
         let weight = span.y - span.x;
+        let middle = t;
+        // Each sample reads two texels. Halfway between them, both would count the same, and
+        // bright lights would show a grid of steps that stays in place on screen.
+        if (between_texels) {
+            let first_part = gaussian_cdf(vec2(t / along_sigma)).x - span.x;
+            t += spacing * (0.25 - 0.5 * first_part / max(weight, 1e-6));
+        }
         // Sampling clamps to the edge texels, so compare the depth there.
         let trace_position = clamp(
             footprint.trace_uv * footprint.trace_size + (t * footprint.along_axis + across) * texel_size,
@@ -410,7 +417,8 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
             // A ray that lands `d` before the contact point appears at an elevation of
             // atan(d tan(e) / own_contact_distance). Integrate between the sample's ends, because
             // its center alone loses light close to the contact point.
-            let ends = max(vec2(contact_distance) + vec2(-0.5, 0.5) * spacing, vec2(0.0));
+            let middle_distance = contact_distance + (t - middle) * footprint.cos_axis_to_incidence;
+            let ends = max(vec2(middle_distance) + vec2(-0.5, 0.5) * spacing, vec2(0.0));
             let seen = own_contact_distance / (footprint.tan_elevation * footprint.cos2_elevation * along_sigma)
                 * (atan(ends * footprint.tan_elevation / own_contact_distance) - footprint.elevation)
                 - t * (1.0 - footprint.cos_axis_to_incidence) / along_sigma;

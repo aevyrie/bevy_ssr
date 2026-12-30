@@ -55,8 +55,11 @@ import package::lobe::{
 import package::ray::{
     ssr_clamp_history_position,
     ssr_history,
+    ssr_history_coverage,
     ssr_history_position,
     ssr_history_texture,
+    ssr_is_in_history,
+    ssr_previous_view_z,
     ssr_raymarch,
     ssr_sample_ray,
 };
@@ -407,34 +410,33 @@ fn ssr_history_color(hit_uv: vec2<f32>) -> vec4<f32> {
     // 4 samples a history texel apart cover one of 4x4.
     let position = ssr_history_position(hit_uv);
     let size = vec2<f32>(textureDimensions(ssr_history_texture));
-    let hit_pixel = hit_uv * vec2<f32>(textureDimensions(depth_prepass_texture));
-    let hit_z = ssr_view_z(textureLoad(depth_prepass_texture, ssr_uv_to_depth_texel(hit_uv), 0));
+    let is_in_history = ssr_is_in_history(position);
+    let hit_z = ssr_previous_view_z(hit_uv);
     var sum = vec4(0.0);
     var fallback = vec4(0.0);
     for (var i = 0; i < 4; i += 1) {
         // In history texels.
-        let offset = vec2<f32>(vec2(i & 1, i >> 1u)) - 0.5;
-        let uv = ssr_clamp_history_position(position + offset) / size;
+        let sample_position = position + vec2<f32>(vec2(i & 1, i >> 1u)) - 0.5;
+        let uv = ssr_clamp_history_position(sample_position) / size;
         let color = textureSampleLevel(ssr_history_texture, color_sampler, uv, 0.0);
         if (color.a == 0.0) {
             return vec4(0.0);
         }
         // Leave out samples that reach past the edge of what the ray hit. A light
         // behind it can be bright enough to outshine it even from a corner.
-        let first_pixel = vec2<i32>(floor(hit_pixel + 2.0 * offset - 0.5));
-        var is_same_surface = true;
-        for (var j = 0; j < 4; j += 1) {
-            let pixel = ssr_clamp_to_viewport(first_pixel + vec2(j & 1, j >> 1u));
-            let z = ssr_view_z(textureLoad(depth_prepass_texture, pixel, 0));
-            is_same_surface = is_same_surface && abs(z - hit_z) <= ssr_settings.thickness;
-        }
-        if (is_same_surface) {
+        let coverage = ssr_history_coverage(sample_position, hit_z);
+        if (coverage.all) {
             sum += vec4(color.rgb, 1.0);
         }
-        fallback += ssr_brightness_weight(color.rgb) * vec4(color.rgb, 1.0);
+        if (coverage.any || !is_in_history) {
+            fallback += ssr_brightness_weight(color.rgb) * vec4(color.rgb, 1.0);
+        }
     }
     if (sum.a == 0.0) {
         sum = fallback;
+    }
+    if (sum.a == 0.0) {
+        return vec4(0.0);
     }
     return vec4(sum.rgb / sum.a, 1.0);
 }

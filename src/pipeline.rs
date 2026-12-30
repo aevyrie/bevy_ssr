@@ -2,7 +2,7 @@ use bevy::{
     asset::{AssetServer, Assets, Handle, load_embedded_asset},
     core_pipeline::{
         FullscreenShader,
-        prepass::{DeferredPrepass, DepthPrepass},
+        prepass::{DeferredPrepass, DepthPrepass, DepthPrepassDoubleBuffer, PreviousViewData},
     },
     ecs::{
         component::Component,
@@ -141,6 +141,19 @@ pub(crate) enum SsrBindings {
     CompositeStochastic,
 }
 
+impl SsrBindings {
+    pub(crate) fn samples_history(self) -> bool {
+        matches!(
+            self,
+            Self::TraceApproximate {
+                sample_history: true
+            } | Self::CompositeApproximate {
+                sample_history: true
+            }
+        )
+    }
+}
+
 struct SsrBindGroupLayouts {
     trace: BindGroupLayoutDescriptor,
     trace_approximate: BindGroupLayoutDescriptor,
@@ -175,6 +188,8 @@ impl SsrBindGroupLayouts {
         let blur_width = (13, binding_types::texture_2d(filterable));
         let history = (14, binding_types::texture_2d(filterable));
         let blur_environment = (15, binding_types::texture_2d(filterable));
+        let previous_depth = (16, binding_types::texture_depth_2d());
+        let previous_view = (17, binding_types::uniform_buffer::<PreviousViewData>(true));
 
         let trace_entries = DynamicBindGroupLayoutEntries::new_with_indices(
             ShaderStages::FRAGMENT,
@@ -233,7 +248,11 @@ impl SsrBindGroupLayouts {
             ),
             trace_approximate_history: BindGroupLayoutDescriptor::new(
                 "ssr_trace_approximate_history_bind_group_layout",
-                &trace_approximate_entries.extend_with_indices((history,)),
+                &trace_approximate_entries.extend_with_indices((
+                    history,
+                    previous_depth,
+                    previous_view,
+                )),
             ),
             blur: BindGroupLayoutDescriptor::new("ssr_blur_bind_group_layout", &blur_entries),
             composite_approximate: BindGroupLayoutDescriptor::new(
@@ -242,7 +261,11 @@ impl SsrBindGroupLayouts {
             ),
             composite_approximate_history: BindGroupLayoutDescriptor::new(
                 "ssr_composite_approximate_history_bind_group_layout",
-                &composite_approximate_entries.extend_with_indices((history,)),
+                &composite_approximate_entries.extend_with_indices((
+                    history,
+                    previous_depth,
+                    previous_view,
+                )),
             ),
             composite_stochastic: BindGroupLayoutDescriptor::new(
                 "ssr_composite_stochastic_bind_group_layout",
@@ -570,10 +593,20 @@ pub fn prepare_ssr_pipelines(
         &ScreenSpaceReflectionsUniform,
         Has<SsrHistorySource>,
         Has<DepthPrepass>,
+        Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepass>,
     )>,
 ) {
-    for (entity, extracted_view, ssr_uniform, taa, depth_prepass, deferred_prepass) in &views {
+    for (
+        entity,
+        extracted_view,
+        ssr_uniform,
+        taa,
+        depth_prepass,
+        previous_depth,
+        deferred_prepass,
+    ) in &views
+    {
         if !depth_prepass || !deferred_prepass {
             remove_pipelines(&mut commands, entity);
             continue;
@@ -587,7 +620,7 @@ pub fn prepare_ssr_pipelines(
             use_depth_pyramid: ssr_uniform.depth_pyramid_max_steps > 0,
             separate_trace_pass: ssr_uniform.trace_block_size > 1 || ssr_uniform.approximate != 0,
             approximate: ssr_uniform.approximate != 0,
-            sample_history: taa && ssr_uniform.approximate != 0,
+            sample_history: taa && previous_depth && ssr_uniform.approximate != 0,
             pass: ScreenSpaceReflectionsPass::Composite,
         };
         let max_textures = render_device.limits().max_sampled_textures_per_shader_stage as usize;

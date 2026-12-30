@@ -1,4 +1,7 @@
 use bevy::{
+    core_pipeline::prepass::{
+        PreviousViewUniformOffset, PreviousViewUniforms, ViewPrepassTextures,
+    },
     ecs::system::Res,
     pbr::{Bluenoise, MeshViewBindGroup},
     prelude::default,
@@ -43,6 +46,8 @@ pub fn screen_space_reflections(
         Option<&ViewScreenSpaceReflectionsTraceTexture>,
         Option<&ViewScreenSpaceReflectionsBlurTextures>,
         Option<&ViewScreenSpaceReflectionsHistoryTexture>,
+        &ViewPrepassTextures,
+        &PreviousViewUniformOffset,
     )>,
     pipeline_cache: Res<PipelineCache>,
     ssr_pipeline: Res<ScreenSpaceReflectionsPipeline>,
@@ -50,6 +55,7 @@ pub fn screen_space_reflections(
     reflection_pyramid_pipelines: Res<SsrReflectionPyramidPipelines>,
     tile_pipelines: Res<SsrTilePipelines>,
     ssr_settings_buffer: Res<ScreenSpaceReflectionsBuffer>,
+    previous_view_uniforms: Res<PreviousViewUniforms>,
     bluenoise: Res<Bluenoise>,
     render_images: Res<RenderAssets<GpuImage>>,
     fallback_image: Res<FallbackImage>,
@@ -69,6 +75,8 @@ pub fn screen_space_reflections(
         trace_texture,
         blur_textures,
         history,
+        prepass_textures,
+        previous_view_offset,
     ) = view.into_inner();
     let timestamps = timestamps.as_deref();
 
@@ -77,6 +85,13 @@ pub fn screen_space_reflections(
     let Some(settings) = ssr_settings_buffer.binding() else {
         return;
     };
+    let Some(previous_view) = previous_view_uniforms.uniforms.binding() else {
+        return;
+    };
+    let previous_depth = prepass_textures.previous_depth_only_view();
+    if key.sample_history && previous_depth.is_none() {
+        return;
+    }
     let Some(composite_pipeline) = pipeline_cache.get_render_pipeline(**composite_pipeline_id)
     else {
         return;
@@ -149,6 +164,9 @@ pub fn screen_space_reflections(
             &depth_pyramid.pyramid.all_mips
         }),
         history: history.map_or(zero_view, |history| &history.view),
+        previous_depth,
+        previous_view,
+        previous_view_offset: previous_view_offset.offset,
         placeholder: zero_view,
     };
 
@@ -333,6 +351,9 @@ struct SsrView<'a> {
     stbn: &'a TextureView,
     depth_pyramid: &'a TextureView,
     history: &'a TextureView,
+    previous_depth: Option<&'a TextureView>,
+    previous_view: BindingResource<'a>,
+    previous_view_offset: u32,
     placeholder: &'a TextureView,
 }
 
@@ -497,10 +518,13 @@ impl SsrView<'_> {
         &'a self,
         entries: DynamicBindGroupEntries<'a>,
     ) -> DynamicBindGroupEntries<'a> {
-        if self.key.sample_history {
-            entries.extend_with_indices(((14, self.history),))
-        } else {
-            entries
+        match self.previous_depth {
+            Some(previous_depth) if self.key.sample_history => entries.extend_with_indices((
+                (14, self.history),
+                (16, previous_depth),
+                (17, self.previous_view.clone()),
+            )),
+            _ => entries,
         }
     }
 
@@ -513,9 +537,8 @@ impl SsrView<'_> {
         entries: &[BindGroupEntry],
         targets: &[&TextureView],
     ) {
-        let layout = self
-            .ssr_pipeline
-            .bind_group_layout(self.key.for_pass(pass).bindings());
+        let bindings = self.key.for_pass(pass).bindings();
+        let layout = self.ssr_pipeline.bind_group_layout(bindings);
         let bind_group = ctx.render_device().create_bind_group(
             label,
             &self.pipeline_cache.get_bind_group_layout(layout),
@@ -553,7 +576,9 @@ impl SsrView<'_> {
             &self.view_bind_group.main_offsets,
         );
         render_pass.set_bind_group(1, &self.view_bind_group.binding_array, &[]);
-        render_pass.set_bind_group(2, &bind_group, &[self.settings_offset]);
+        let offsets = [self.settings_offset, self.previous_view_offset];
+        let offset_count = if bindings.samples_history() { 2 } else { 1 };
+        render_pass.set_bind_group(2, &bind_group, &offsets[..offset_count]);
         render_pass.draw(0..3, 0..1);
         pass_span.end(&mut render_pass);
     }

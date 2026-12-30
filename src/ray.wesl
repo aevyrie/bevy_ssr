@@ -12,18 +12,20 @@ import bevy_pbr::{
         utils,
         view_transformations::position_world_to_ndc,
     },
-    prepass::utils as prepass_utils,
+    prepass::{bindings::PreviousViewUniforms, utils as prepass_utils},
 };
 import bevy_render::maths::orthonormalize;
 import package::common::{
     color_sampler,
     ssr_blue_noise,
+    ssr_clamp_to_viewport,
     ssr_has_blue_noise,
     ssr_is_mirror,
     ssr_noise_seed,
     ssr_ray_roughness,
     ssr_settings,
     ssr_uv_to_depth_texel,
+    ssr_view_z,
     ssr_world_position,
 };
 import package::raymarch::{
@@ -39,6 +41,10 @@ import package::raymarch::{
 /// Alpha is 0 where there's no history, or nothing was drawn.
 @group(2) @binding(14) var ssr_history_texture: texture_2d<f32>;
 
+/// The depth prepass that the history was drawn with.
+@group(2) @binding(16) var ssr_previous_depth_texture: texture_depth_2d;
+@group(2) @binding(17) var<uniform> ssr_previous_view: PreviousViewUniforms;
+
 /// The history isn't jittered, so this removes the current frame's jitter.
 fn ssr_history_position(hit_uv: vec2<f32>) -> vec2<f32> {
     let size = vec2<f32>(textureDimensions(depth_prepass_texture));
@@ -51,7 +57,45 @@ fn ssr_history_position(hit_uv: vec2<f32>) -> vec2<f32> {
             * view.main_pass_viewport.zw;
     }
     // Each history texel covers 2x2 pixels.
-    return ssr_clamp_history_position(0.5 * position);
+    return 0.5 * position;
+}
+
+/// The view-space depth that the hit point had in the previous frame.
+fn ssr_previous_view_z(hit_uv: vec2<f32>) -> f32 {
+    let clip = ssr_previous_view.clip_from_world * vec4(ssr_world_position(hit_uv), 1.0);
+    return ssr_view_z(clip.z / clip.w);
+}
+
+struct SsrHistoryCoverage {
+    /// Whether the history shows the hit surface at all.
+    any: bool,
+    /// Whether it shows nothing else.
+    all: bool,
+}
+
+/// Compares depths, because the history can show an object that has since moved away from
+/// in front of the hit.
+fn ssr_history_coverage(position: vec2<f32>, view_z: f32) -> SsrHistoryCoverage {
+    // The nearest 2x2 pixels.
+    let first_pixel = vec2<i32>(floor(2.0 * position - 0.5));
+    var nearest = -1e30;
+    var farthest = 1e30;
+    for (var i = 0; i < 4; i += 1) {
+        let pixel = ssr_clamp_to_viewport(first_pixel + vec2(i & 1, i >> 1u));
+        let z = ssr_view_z(textureLoad(ssr_previous_depth_texture, pixel, 0));
+        nearest = max(nearest, z);
+        farthest = min(farthest, z);
+    }
+    let thickness = ssr_settings.thickness;
+    // On a slope, depths between the pixels are on the surface too.
+    return SsrHistoryCoverage(
+        farthest - thickness <= view_z && view_z <= nearest + thickness,
+        nearest - view_z <= thickness && view_z - farthest <= thickness,
+    );
+}
+
+fn ssr_is_in_history(position: vec2<f32>) -> bool {
+    return all(position == ssr_clamp_history_position(position));
 }
 
 /// The current frame has no reflections yet, so switching to it off screen would flicker.
@@ -62,7 +106,12 @@ fn ssr_clamp_history_position(position: vec2<f32>) -> vec2<f32> {
 }
 
 fn ssr_history(hit_uv: vec2<f32>) -> vec4<f32> {
-    let uv = ssr_history_position(hit_uv) / vec2<f32>(textureDimensions(ssr_history_texture));
+    let position = ssr_history_position(hit_uv);
+    if (ssr_is_in_history(position) &&
+        !ssr_history_coverage(position, ssr_previous_view_z(hit_uv)).any) {
+        return vec4(0.0);
+    }
+    let uv = ssr_clamp_history_position(position) / vec2<f32>(textureDimensions(ssr_history_texture));
     return textureSampleLevel(ssr_history_texture, color_sampler, uv, 0.0);
 }
 

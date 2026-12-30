@@ -11,7 +11,7 @@ use bevy::{
             DEPTH_PREPASS_TEXTURE_SUPPORTED, main_opaque_pass_3d, main_transparent_pass_3d,
             prepare_prepass_textures,
         },
-        prepass::{DeferredPrepass, DepthPrepass},
+        prepass::{DeferredPrepass, DepthPrepassDoubleBuffer},
         schedule::{Core3d, Core3dSystems},
     },
     ecs::{
@@ -67,7 +67,8 @@ pub struct ScreenSpaceReflectionsPlugin;
 /// Add this component to a camera to enable *screen-space reflections* (SSR).
 ///
 /// Screen-space reflections currently require deferred rendering in order to
-/// appear. Therefore, they also need the [`DepthPrepass`] and [`DeferredPrepass`]
+/// appear. Therefore, they also need the
+/// [`DepthPrepass`](bevy::core_pipeline::prepass::DepthPrepass) and [`DeferredPrepass`]
 /// components, which are inserted automatically,
 /// but deferred rendering itself is not automatically enabled.
 ///
@@ -89,7 +90,7 @@ pub struct ScreenSpaceReflectionsPlugin;
 /// shaders or storage textures.
 #[derive(Clone, Component, Reflect)]
 #[reflect(Component, Default, Clone)]
-#[require(DepthPrepass, DeferredPrepass, TonemappingPass)]
+#[require(DepthPrepassDoubleBuffer, DeferredPrepass, TonemappingPass)]
 #[doc(alias = "Ssr")]
 pub struct ScreenSpaceReflections {
     /// The perceptual roughness range, from 0.0 to 1.0, over which SSR fades
