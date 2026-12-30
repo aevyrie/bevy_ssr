@@ -59,9 +59,8 @@ use prepare::{
     ViewScreenSpaceReflectionsTraceTexture, prepare_ssr_depth_pyramids, prepare_ssr_trace_textures,
 };
 
-/// Enables screen-space reflections for a camera.
-///
-/// Screen-space reflections are currently only supported with deferred rendering.
+/// Adds support for [`ScreenSpaceReflections`], which replaces Bevy's component of
+/// the same name.
 pub struct ScreenSpaceReflectionsPlugin;
 
 /// Add this component to a camera to enable *screen-space reflections* (SSR).
@@ -73,9 +72,8 @@ pub struct ScreenSpaceReflectionsPlugin;
 /// but deferred rendering itself is not automatically enabled.
 ///
 /// They also need colors that aren't tonemapped or clamped yet, so this inserts
-/// [`TonemappingPass`]. Cameras that share a render target ignore that component,
-/// and cameras without tonemapping don't need the pass, so add
-/// [`Hdr`](bevy::camera::Hdr) to those instead.
+/// [`TonemappingPass`]. That has no effect on cameras that share a render target
+/// or don't tonemap, so add [`Hdr`](bevy::camera::Hdr) to those instead.
 ///
 /// As with all screen-space techniques, SSR can only reflect objects on screen.
 /// When objects leave the camera, they will disappear from reflections.
@@ -90,6 +88,7 @@ pub struct ScreenSpaceReflectionsPlugin;
 /// shaders or storage textures.
 #[derive(Clone, Component, Reflect)]
 #[reflect(Component, Default, Clone)]
+// The previous depth shows which parts of the color history were hidden.
 #[require(DepthPrepassDoubleBuffer, DeferredPrepass, TonemappingPass)]
 #[doc(alias = "Ssr")]
 pub struct ScreenSpaceReflections {
@@ -159,7 +158,7 @@ pub struct ScreenSpaceReflections {
     /// Whether to refine the hit with one step of the secant method after the
     /// bisection, by intersecting the ray with the slope of the surface.
     ///
-    /// This samples the depth buffer once more.
+    /// This costs as much as one more bisection step.
     pub use_secant: bool,
 
     /// Whether to skip empty space along each ray with a hierarchical depth
@@ -167,22 +166,23 @@ pub struct ScreenSpaceReflections {
     ///
     /// Each frame, this builds a mip chain of the nearest depth in each block
     /// of pixels. Rays skip the blocks they pass in front of, and the linear
-    /// march only tests the short segments where they may pass behind
-    /// something.
+    /// march tests the short segments where they may pass behind something.
     ///
     /// This improves quality rather than performance: the linear march alone
-    /// can step over thin or distant objects, while this finds them at a
-    /// similar GPU cost.
+    /// can step over thin or distant objects. With it, SSR took 20 to 25% longer
+    /// in two test scenes.
     pub use_depth_pyramid: bool,
 
     /// The resolution at which reflection rays are traced.
     ///
     /// Lower resolutions trace fewer rays, which reduces GPU time but loses
-    /// detail. The result is upsampled with a depth-aware filter.
+    /// detail. [`ScreenSpaceReflectionsMode::Approximate`] still traces a ray per pixel
+    /// on the thin parts and smooth edges of reflective surfaces, such as metals,
+    /// which would flicker otherwise.
     pub resolution: ScreenSpaceReflectionsResolution,
 
-    /// How to approximate the reflections of rough surfaces. This affects both
-    /// quality and GPU time.
+    /// How to find reflections on rough surfaces: by blurring mirror rays, or
+    /// with noisy random rays.
     pub mode: ScreenSpaceReflectionsMode,
 }
 
@@ -190,8 +190,8 @@ pub struct ScreenSpaceReflections {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Reflect)]
 #[reflect(Default, Clone, PartialEq, Hash, Debug)]
 pub enum ScreenSpaceReflectionsMode {
-    /// Trace one mirror ray per texel, and blur the result by the surface's
-    /// roughness and the distance to the hit.
+    /// Trace mirror rays, and blur the result by the surface's roughness and
+    /// the distance to the hit.
     ///
     /// This is free of noise and works without temporal antialiasing, but it
     /// can take more GPU time than [`Self::Stochastic`]. It misses objects that
@@ -208,8 +208,7 @@ pub enum ScreenSpaceReflectionsMode {
     /// Trace rays in random directions, importance sampled from the GGX lobe.
     ///
     /// This captures the whole lobe, but is noisy and relies on temporal
-    /// antialiasing. At [`ScreenSpaceReflectionsResolution::Full`], clear coats
-    /// keep the environment map's reflection.
+    /// antialiasing.
     Stochastic,
 }
 
@@ -242,7 +241,8 @@ impl ScreenSpaceReflectionsResolution {
 /// A version of [`ScreenSpaceReflections`] for upload to the GPU.
 ///
 /// For more information on these fields, see the corresponding documentation in
-/// [`ScreenSpaceReflections`].
+/// [`ScreenSpaceReflections`]. Must match `ScreenSpaceReflectionsSettings` in
+/// `common.wesl`.
 #[derive(Clone, Copy, Component, ShaderType)]
 pub struct ScreenSpaceReflectionsUniform {
     min_perceptual_roughness: f32,
@@ -255,7 +255,6 @@ pub struct ScreenSpaceReflectionsUniform {
     linear_steps: u32,
     linear_march_exponent: f32,
     bisection_steps: u32,
-    /// A boolean converted to a `u32`.
     use_secant: u32,
     /// Zero if the depth pyramid is disabled.
     depth_pyramid_max_steps: u32,
@@ -263,8 +262,8 @@ pub struct ScreenSpaceReflectionsUniform {
     approximate: u32,
 }
 
-/// With half as many, rays that ran alongside an object ran out, and the linear march then
-/// stepped over its edges.
+/// With half as many, rays that pass close to an object ran out of steps, and the linear
+/// march then stepped over its edges.
 const DEPTH_PYRAMID_SKIP_STEPS: u32 = 48;
 
 impl Plugin for ScreenSpaceReflectionsPlugin {
@@ -290,6 +289,7 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
             return;
         };
         let device = render_app.world().resource::<RenderDevice>();
+        // Each dispatch for the depth pyramid writes 4 mip levels.
         if device.limits().max_storage_textures_per_shader_stage < 4 {
             warn!(
                 "ScreenSpaceReflectionsPlugin not loaded. GPU lacks support: \
@@ -338,8 +338,6 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
 }
 
 impl Default for ScreenSpaceReflections {
-    // Reasonable default values.
-    //
     // The raymarching values are from
     // <https://gist.github.com/h3r2tic/9c8356bdaefbe80b1a22ae0aaee192db?permalink_comment_id=4552149#gistcomment-4552149>.
     fn default() -> Self {

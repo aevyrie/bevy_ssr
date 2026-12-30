@@ -1,6 +1,4 @@
 //! The previous frame, which approximate mode samples hit colors from.
-//!
-//! This is the only module that depends on Bevy's temporal antialiasing.
 
 use bevy::{
     anti_alias::taa::{TemporalAntiAliasing, temporal_anti_alias},
@@ -37,10 +35,6 @@ use bevy::{
 
 use crate::{ScreenSpaceReflectionsUniform, SsrTimestamps};
 
-/// The component of views that have a history to sample.
-pub(crate) type SsrHistorySource = TemporalAntiAliasing;
-
-/// Adds the systems that keep the previous frame.
 pub(crate) fn add_systems(render_app: &mut SubApp) {
     render_app
         .add_systems(RenderStartup, init_ssr_history_pipeline)
@@ -56,20 +50,15 @@ pub(crate) fn add_systems(render_app: &mut SubApp) {
         );
 }
 
-/// The format of [`ViewScreenSpaceReflectionsHistoryTexture`].
 const SSR_HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
-/// The previous frame after temporal antialiasing, at half resolution, which
-/// approximate mode samples hit colors from.
+/// The previous frame after temporal antialiasing, at half resolution.
 #[derive(Component)]
 pub struct ViewScreenSpaceReflectionsHistoryTexture {
     texture: Texture,
     pub(crate) view: TextureView,
 }
 
-/// Creates the history texture for each view with approximate reflections and
-/// temporal antialiasing, and removes it from the others, such as inactive
-/// cameras.
 fn prepare_ssr_history(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -77,12 +66,13 @@ fn prepare_ssr_history(
         Entity,
         Option<&ViewTarget>,
         &ScreenSpaceReflectionsUniform,
-        Option<&SsrHistorySource>,
+        Option<&TemporalAntiAliasing>,
         Option<&ViewScreenSpaceReflectionsHistoryTexture>,
     )>,
 ) {
     for (entity, target, ssr, taa, history) in &views {
-        // Without temporal antialiasing, hits sample the current frame instead.
+        // Inactive cameras have no view target. Their history has to go, or they could
+        // reflect an old frame when they're active again.
         let Some((target, taa)) = target.zip(taa).filter(|_| ssr.approximate != 0) else {
             if history.is_some() {
                 commands
@@ -119,7 +109,6 @@ fn prepare_ssr_history(
     }
 }
 
-/// The pipeline of `ssr_history.wesl`.
 #[derive(Resource)]
 pub struct SsrHistoryPipeline {
     layout: BindGroupLayoutDescriptor,
@@ -169,7 +158,7 @@ fn init_ssr_history_pipeline(
     commands.insert_resource(SsrHistoryPipeline { layout, id });
 }
 
-/// Copies the output of temporal antialiasing to
+/// Downsamples the output of temporal antialiasing into
 /// [`ViewScreenSpaceReflectionsHistoryTexture`], for the next frame.
 pub fn copy_ssr_history(
     view: ViewQuery<(&ViewTarget, &ViewScreenSpaceReflectionsHistoryTexture)>,
@@ -182,13 +171,12 @@ pub fn copy_ssr_history(
     let Some(render_pipeline) = pipeline_cache.get_render_pipeline(pipeline.id) else {
         return;
     };
+    let taa_output = target.main_texture_view();
+    let taa_input = target.main_texture_other_view();
     let bind_group = ctx.render_device().create_bind_group(
         "ssr_history_bind_group",
         &pipeline_cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::sequential((
-            target.main_texture_view(),
-            target.main_texture_other_view(),
-        )),
+        &BindGroupEntries::sequential((taa_output, taa_input)),
     );
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

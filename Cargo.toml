@@ -8,17 +8,13 @@ description = "Screen-space reflections for Bevy, with a Hi-Z depth pyramid and 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-# Bevy's main branch, pinned: the plugin tracks main. Set once for every target, so there is only
-# ever one build configuration. `bluenoise_texture` gives stochastic mode blue noise.
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bluenoise_texture"] }
 
+# Keep in sync with harness/Cargo.toml.
 [dev-dependencies]
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bevy_feathers", "jpeg", "free_camera"] }
 
-# As in Bevy's workspace: systems have many parameters, with long types.
+# Keep in sync with harness/Cargo.toml.
 [lints.clippy]
 type_complexity = "allow"
 too_many_arguments = "allow"
-
-[profile.release]
-debug = "line-tables-only"

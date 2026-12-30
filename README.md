@@ -11,23 +11,22 @@ runs on unmodified Bevy `main` and replaces Bevy's built-in SSR:
   noisy random rays. With temporal antialiasing, it samples the previous frame, so reflections can show other
   reflections;
 - reflections of everything opaque, including what the forward pass draws;
-- clear coat reflections, which Bevy's SSR loses (not in stochastic mode at full resolution);
+- clear coat reflections, which Bevy's SSR loses;
 - the environment map's reflection where rays miss is occluded by SSAO, as it is with SSR off.
 
-Approximate mode usually takes more GPU time than stochastic mode. If speed matters most, use
-`ScreenSpaceReflectionsMode::Stochastic` with temporal antialiasing.
+Approximate mode took 25 to 60% more GPU time than stochastic mode in three test scenes at quarter
+resolution. If speed matters most, use `ScreenSpaceReflectionsMode::Stochastic` with temporal antialiasing.
 
 Known limitations:
 
 - Distance fog isn't applied to reflections, so in dense fog, they can be darker or brighter than the fog.
 - Forward materials that skip the prepass get the reflections of the surface behind them.
 - WebGL 2 isn't supported.
-- The order relative to the atmosphere's sky pass is undefined.
-- With temporal antialiasing, SSAO and an environment map together, it can exceed the 16 sampled textures that WebGPU
+- The order relative to the atmosphere's sky pass is undefined, so distant reflections can lack haze.
+- With temporal antialiasing, SSAO and an environment map together, the plugin can exceed the 16 sampled textures that WebGPU
   guarantees. On devices that support no more, reflections are then disabled, with a warning.
 - Bevy's temporal antialiasing doesn't support cameras whose viewport is smaller than the render target, so neither do
   reflections with it.
-- In stochastic mode at full resolution, clear coats only reflect the environment map.
 
 Report: https://aevyrie.github.io/bevy_ssr/
 
@@ -101,7 +100,7 @@ Switches, such as `SSR_STILL`, are on when set to anything but `0`. A value that
 | `LF_CAM`, `LF_LOOK`, `LF_LAMP` | `car`: the camera's position and target, as `x,y,z`, and the lamps' radius |
 | `SSR_GPU_TIMING`, `SSR_TIMING_WINDOW` | prints each pass's GPU time, over this many frames (600) |
 
-These work only with `SSR_SHOT`, as does choosing between the example's own models with `SSR_MODEL`:
+These work only with `SSR_SHOT`, as do the `SSR_MODEL` values other than `columns` and `car`:
 
 | Variable | |
 |---|---|

@@ -55,15 +55,14 @@ import package::ray::{
     ssr_history_coverage,
     ssr_history_position,
     ssr_history_texture,
-    ssr_is_in_history,
     ssr_previous_view_z,
     ssr_raymarch,
     ssr_sample_ray,
 };
 import package::raymarch::is_orthographic;
 
-/// Each texel stores the ray rather than the reflected color, so that nearby
-/// pixels can reweight it by their own BRDF:
+/// Each texel stores the ray rather than the reflected color, so that in stochastic
+/// mode, nearby pixels can reweight it by their own BRDF:
 ///
 /// * X is the ray's direction, octahedral-encoded as two 16-bit unorms.
 ///
@@ -117,7 +116,7 @@ struct SsrTraceResult {
     hit: bool,
     hit_uv: vec2<f32>,
     blur_log2: f32,
-    /// Where the hit object touches the surface, in trace texels.
+    /// In trace texels.
     contact_distance: f32,
 }
 
@@ -179,6 +178,7 @@ fn ssr_trace(in: FullscreenVertexOutput) -> SsrTraceResult {
             // they touch, so on screen that's about halfway to the hit.
             let ray_length = length(result.hit_uv * vec2<f32>(textureDimensions(depth_prepass_texture)) - pixel)
                 / f32(ssr_settings.trace_block_size);
+            // Distances under a texel made reflections less accurate near contact.
             traced.contact_distance = max(0.5 * ray_length, 1.0);
         }
         traced.ray.z = ssr_pack_surface(pbr_input.material.perceptual_roughness, lobe);
@@ -270,19 +270,20 @@ fn ssr_curved_lobe(
     let flat_width = SSR_BLUR_PER_SIGMA * flat_lobe.aspect
         * ssr_lobe_sigma(hit_distance, ssr_view_z(depth), pbr_input.material.perceptual_roughness);
     let min_width = min(flat_lobe.aspect / max(flat_width, 1.0), ellipse.length);
-    let lobe_width = clamp(ellipse.width, min_width, max(flat_lobe.aspect, min_width));
-    // The number of samples grows with the anisotropy, so limit it to 4:1, or to the flat
-    // surface's if that's higher.
-    let lobe_length = max(min(min(ellipse.length, 1.0), lobe_width / min(flat_lobe.aspect, 0.25)), lobe_width);
+    // `ssr_pack_surface` can't store a `width_scale` above 1.
+    let lobe_width = clamp(ellipse.width, min_width, flat_lobe.aspect);
+    // The number of samples grows with the anisotropy.
+    let min_aspect = min(flat_lobe.aspect, 0.25);
+    let lobe_length = max(min(min(ellipse.length, 1.0), lobe_width / min_aspect), lobe_width);
     // Flat surfaces keep their exact axis, which `ssr_pack_surface` would round.
     if (abs(lobe_length - 1.0) < 0.02 && abs(lobe_width - flat_lobe.aspect) < 0.02 * flat_lobe.aspect) {
         return flat_lobe;
     }
     return SsrLobe(
-        min(lobe_width / flat_lobe.aspect, 1.0),
-        min(lobe_width / lobe_length, 1.0),
+        lobe_width / flat_lobe.aspect,
+        lobe_width / lobe_length,
         vec2(cos(ellipse.angle), sin(ellipse.angle)),
-        lobe_width >= flat_lobe.aspect && lobe_length >= 1.0,
+        false,
     );
 }
 
@@ -306,41 +307,31 @@ fn ssr_hit_color(texel: vec2<i32>) -> vec3<f32> {
     return color / total;
 }
 
-/// With fewer samples than pixels per ray, or with unequal weights, small lights flicker as
-/// they move between rays.
+/// If the samples don't cover every pixel of the block, or have unequal weights, small lights
+/// flicker as they move between rays.
 fn ssr_history_color(hit_uv: vec2<f32>) -> vec4<f32> {
-    // The history is at half resolution, where bilinear filtering covers a block
-    // of 2x2 pixels.
+    // One bilinear sample of the history covers 2x2 pixels.
     if (ssr_settings.trace_block_size <= 2u) {
         return ssr_history(hit_uv);
     }
-    // 4 samples a history texel apart cover one of 4x4.
+    // 4 samples, a history texel apart, cover 4x4 pixels.
     let position = ssr_history_position(hit_uv);
     let size = vec2<f32>(textureDimensions(ssr_history_texture));
-    let is_in_history = ssr_is_in_history(position);
     let hit_z = ssr_previous_view_z(hit_uv);
     var sum = vec4(0.0);
-    var fallback = vec4(0.0);
     for (var i = 0; i < 4; i += 1) {
-        // In history texels.
         let sample_position = position + vec2<f32>(vec2(i & 1, i >> 1u)) - 0.5;
         let uv = ssr_clamp_history_position(sample_position) / size;
         let color = textureSampleLevel(ssr_history_texture, color_sampler, uv, 0.0);
         if (color.a == 0.0) {
             return vec4(0.0);
         }
-        // Leave out samples that reach past the edge of what the ray hit. A light
-        // behind it can be bright enough to outshine it even from a corner.
+        // Samples can reach past the edge of what the ray hit, where a light behind it can
+        // outshine it.
         let coverage = ssr_history_coverage(sample_position, hit_z);
-        if (coverage.all) {
+        if (coverage.shows_only_surface) {
             sum += vec4(color.rgb, 1.0);
         }
-        if (coverage.any || !is_in_history) {
-            fallback += ssr_brightness_weight(color.rgb) * vec4(color.rgb, 1.0);
-        }
-    }
-    if (sum.a == 0.0) {
-        sum = fallback;
     }
     if (sum.a == 0.0) {
         return vec4(0.0);

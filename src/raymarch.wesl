@@ -444,10 +444,7 @@ struct DepthRayMarch {
     /// Size of the depth buffer we're marching in, in pixels.
     depth_tex_size: vec2<f32>,
 
-    /// The maximum number of steps through the depth pyramid, after which the
-    /// linear march covers the rest of the ray. Zero disables the pyramid.
-    ///
-    /// Requires the `DEPTH_PYRAMID_RAYMARCH` shader def; ignored otherwise.
+    /// Zero disables the pyramid.
     depth_pyramid_max_steps: u32,
 }
 
@@ -548,15 +545,13 @@ fn depth_ray_march_march(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarc
 }
 
 fn depth_ray_march_march_linear(raymarch: ptr<function, DepthRayMarch>) -> DepthRayMarchResult {
-    var crossed = false;
-    return depth_ray_march_march_linear_impl(raymarch, &crossed);
+    var went_behind_surface = false;
+    return depth_ray_march_march_linear_impl(raymarch, &went_behind_surface);
 }
 
-/// Like `depth_ray_march_march_linear`, but also reports whether the ray went
-/// behind the depth buffer, even if the hit was then rejected as too deep.
 fn depth_ray_march_march_linear_impl(
     raymarch: ptr<function, DepthRayMarch>,
-    crossed: ptr<function, bool>,
+    went_behind_surface: ptr<function, bool>,
 ) -> DepthRayMarchResult {
     var res = DepthRayMarchResult(false, 0.0, vec2(0.0), 0.0, 0.0);
 
@@ -601,7 +596,7 @@ fn depth_ray_march_march_linear_impl(
     );
 
     res.hit_t = hit_t;
-    *crossed = intersected;
+    *went_behind_surface = intersected;
 
     if (intersected && hit.penetration < depth_thickness && hit.distance < depth_thickness) {
         res.hit = true;
@@ -617,9 +612,6 @@ fn depth_ray_march_march_linear_impl(
     return res;
 }
 
-// Clip-space depth is affine in screen space along a ray, so the ray can be
-// parameterized by the same `t` in pixels and in reversed-Z depth.
-
 @if(DEPTH_PYRAMID_RAYMARCH)
 @group(2) @binding(5) var depth_pyramid: texture_2d<f32>;
 
@@ -634,21 +626,17 @@ fn hiz_cell_depth(cell: vec2<i32>, level: u32) -> f32 {
 /// Pushes a ray on a cell's boundary into the next cell.
 const HIZ_NUDGE_PX: f32 = 0.01;
 
-/// At full resolution, rays that graze a surface would crawl along it one pixel at a
-/// time.
-const HIZ_MIN_LEVEL: u32 = 2u;
-
-/// Larger cells near the start would contain the surface that the ray leaves, so they could
-/// never be skipped.
+/// Levels 1 and 2 start at twice their cell size, because larger cells near the start would
+/// contain the surface that the ray leaves, so they could never be skipped. Finer levels
+/// further along would make rays that graze a surface crawl along it one pixel at a time.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_finest_level(traveled_px: f32) -> u32 {
-    return select(select(0u, 1u, traveled_px >= 4.0), HIZ_MIN_LEVEL, traveled_px >= 8.0);
+    return select(select(0u, 1u, traveled_px >= 4.0), 2u, traveled_px >= 8.0);
 }
 
-/// Returns false if there is no cell where the ray may pass behind the depth buffer, or if
-/// it runs out of steps.
+/// NDC depth is linear in screen space along a ray, so `t` interpolates both.
 @if(DEPTH_PYRAMID_RAYMARCH)
-fn hiz_trace(
+fn hiz_find_candidate(
     start_px: vec2<f32>,
     delta_px: vec2<f32>,
     screen_px: vec2<f32>,
@@ -703,7 +691,7 @@ fn hiz_trace(
     return false;
 }
 
-/// Checking more cells didn't find more hits.
+/// Fewer flickered slightly more in motion, and 16 didn't find more hits.
 const HIZ_MAX_CANDIDATES: u32 = 4u;
 
 @if(DEPTH_PYRAMID_RAYMARCH)
@@ -723,7 +711,7 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
     let delta_z = ray_end_cs.z - ray_start_cs.z;
 
     for (var candidate = 0u; candidate <= HIZ_MAX_CANDIDATES; candidate += 1u) {
-        let found = hiz_trace(start_px, delta_px, screen_px, ray_start_cs.z, delta_z, &t, &steps_left);
+        let found = hiz_find_candidate(start_px, delta_px, screen_px, ray_start_cs.z, delta_z, &t, &steps_left);
         if (!found && t >= 1.0) {
             return DepthRayMarchResult(false, 1.0, ray_end_uv, 0.0, 0.0);
         }
@@ -747,13 +735,14 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
             if (segment.use_secant) {
                 segment.bisection_steps = min(segment.bisection_steps, 2u);
             }
+            // With less, the end of the segment would never be checked.
             segment.jitter = 1.0;
         }
-        var crossed = false;
-        var res = depth_ray_march_march_linear_impl(&segment, &crossed);
+        var went_behind_surface = false;
+        var res = depth_ray_march_march_linear_impl(&segment, &went_behind_surface);
         res.hit_t = mix(segment_start_t, segment_end_t, res.hit_t);
-        // The rest of the ray is behind something, where continuing only added false hits.
-        let stopped = crossed && !(*raymarch).march_behind_surfaces;
+        // Continuing behind objects leaks light through thin ones, like a wheel's spokes.
+        let stopped = went_behind_surface && !(*raymarch).march_behind_surfaces;
         if (res.hit || stopped || segment_end_t >= 1.0) {
             return res;
         }

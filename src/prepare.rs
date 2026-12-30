@@ -83,6 +83,7 @@ impl SsrPyramid {
             dimension,
             ..
         } = descriptor;
+        // Must match `ssr_pyramid_levels` in `common.wesl`.
         let mip_level_count = size.max_mips(dimension).min(max_mip_count);
         let texture = texture_cache.get(
             render_device,
@@ -114,6 +115,7 @@ impl SsrPyramid {
 /// In texels of the trace texture. Must match `SSR_TILE_SIZE` in `common.wesl`.
 const SSR_TILE_SIZE: u32 = 16;
 
+/// 2 dispatches of 4 levels each.
 const SSR_DEPTH_PYRAMID_MIPS: u32 = 8;
 
 /// Must match `SSR_MAX_PYRAMID_LEVELS` in `common.wesl`.
@@ -173,11 +175,13 @@ pub(crate) fn prepare_ssr_depth_pyramids(
             continue;
         };
 
-        let depth_size = div_ceil(depth.texture.texture.size(), 1 << SSR_DEPTH_PYRAMID_MIPS);
-        let padded_size = |length| length << (SSR_DEPTH_PYRAMID_MIPS - 1);
+        // Every level must be exactly half the size of the previous one, because
+        // `hiz_find_candidate` finds cells by shifting pixel coordinates.
+        let last_mip_size = div_ceil(depth.texture.texture.size(), 1 << SSR_DEPTH_PYRAMID_MIPS);
+        let first_mip_size = |length| length << (SSR_DEPTH_PYRAMID_MIPS - 1);
         let size = Extent3d {
-            width: padded_size(depth_size.width),
-            height: padded_size(depth_size.height),
+            width: first_mip_size(last_mip_size.width),
+            height: first_mip_size(last_mip_size.height),
             depth_or_array_layers: 1,
         };
         let pyramid = SsrPyramid::new(
@@ -246,7 +250,6 @@ pub(crate) fn prepare_ssr_trace_textures(
             continue;
         };
 
-        // The render target can be larger than the view's viewport.
         let size = div_ceil(depth.texture.texture.size(), scale);
         let texture = texture_cache.get(
             &render_device,
@@ -375,6 +378,7 @@ fn create_blur_textures(
         "ssr_blur_environment",
     ]
     .map(|label| create_blur_view(label, trace_size));
+    // These divisors must match `SSR_BLUR_SCALE` in `blur.wesl`.
     let wide_size = div_ceil(trace_size, 2);
     let blur_wide =
         ["ssr_blur_wide", "ssr_blur_wide_width"].map(|label| create_blur_view(label, wide_size));

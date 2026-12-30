@@ -16,8 +16,6 @@ import bevy_pbr::render::{
 import bevy_render::utils::octahedral_decode;
 import package::common::{
     ssr_sample_color,
-    ssr_blue_noise,
-    ssr_has_blue_noise,
     ssr_noise_seed,
     ssr_ray_roughness,
     ssr_settings,
@@ -37,11 +35,12 @@ import package::raymarch::{is_orthographic, ndc_to_depth_uv};
 /// Above this, 4 rays leave blotches, but always considering all 16 costs too much.
 const SSR_REUSE_ALL_ROUGHNESS: f32 = 0.35;
 
-/// Relative to the distance: a weight of 1/e for each 2% of difference.
+/// A weight of 1/e for each 2% of difference, relative to the distance, or to the height of
+/// an orthographic view.
 const SSR_DEPTH_REJECTION: f32 = 50.0;
 
-/// Weights nearby rays by this pixel's BRDF over the ray's PDF [1], and picks one.
-/// Blending them would turn the noise into blotches, which temporal antialiasing keeps.
+/// Based on [1], but picks a single ray. Blending several would turn the noise into blotches,
+/// which temporal antialiasing keeps.
 ///
 /// [1]: https://www.ea.com/frostbite/news/stochastic-screen-space-reflections
 fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) -> vec4<f32> {
@@ -60,10 +59,8 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
 
     // 1 in W for a hit.
     var hits: array<vec4<f32>, 16>;
-    var depth_weights: array<f32, 16>;
-    var brdf_weights: array<f32, 16>;
-    var total_depth_weight = 0.0;
-    var total_brdf_weight = 0.0;
+    var weights: array<f32, 16>;
+    var total_weight = 0.0;
     var count = 0;
 
     let one_ray_per_quadrant = perceptual_roughness <= SSR_REUSE_ALL_ROUGHNESS;
@@ -91,9 +88,6 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
             hit_world = origin + R * hit_distance;
         }
 
-        // If the nearest rays were favored, neighboring pixels would often pick the same one.
-        let depth_weight = ssr_depth_weight(origin_depth, view_z);
-
         let L = select(R, normalize(hit_world - P), hit);
         let NdotL = dot(N, L);
         var brdf_over_pdf = 0.0;
@@ -104,24 +98,22 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
         }
 
         hits[count] = vec4(hit_world, select(0.0, 1.0, hit));
-        depth_weights[count] = depth_weight;
-        brdf_weights[count] = depth_weight * brdf_over_pdf;
-        total_depth_weight += depth_weights[count];
-        total_brdf_weight += brdf_weights[count];
+        // Weighting by distance on screen too would make neighboring pixels often pick the
+        // same ray, which temporal antialiasing keeps as blotches.
+        weights[count] = ssr_depth_weight(origin_depth, view_z) * brdf_over_pdf;
+        total_weight += weights[count];
         count += 1;
     }
 
-    let use_brdf = total_brdf_weight > 0.0;
-    var random = utils::rand_f(&rng);
-    if (ssr_has_blue_noise()) {
-        random = ssr_blue_noise(frag_coord.xy).w;
+    if (total_weight <= 0.0) {
+        return vec4(0.0);
     }
-    random *= select(total_depth_weight, total_brdf_weight, use_brdf);
+    let random = utils::rand_f(&rng) * total_weight;
     var pick = vec4(0.0);
     var sum = 0.0;
     for (var i = 0; i < count; i += 1) {
         pick = hits[i];
-        sum += select(depth_weights[i], brdf_weights[i], use_brdf);
+        sum += weights[i];
         if (random < sum) {
             break;
         }
@@ -151,7 +143,7 @@ fn ssr_upsample_mirror(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) ->
             continue;
         }
         let blend = mix(1.0 - bilinear, bilinear, vec2<f32>(offset));
-        let weight = (blend.x * blend.y + 1e-4) * ssr_depth_weight(bitcast<f32>(traced.w), view_z);
+        let weight = blend.x * blend.y * ssr_depth_weight(bitcast<f32>(traced.w), view_z);
         let hit_distance = bitcast<f32>(traced.y);
         if (hit_distance >= 0.0) {
             hit_distance_sum += weight * hit_distance;
@@ -184,7 +176,8 @@ fn ssr_depth_weight(origin_depth: f32, view_z: f32) -> f32 {
 /// Relative to the hits nearby. Rays that miss would otherwise cross the whole view.
 const SSR_EDGE_RAY_LENGTH: f32 = 1.5;
 
-/// A clearcoat usually has the base layer's normal, so this saves tracing its ray again.
+/// The G-buffer has no clearcoat normal, so a clearcoat has the base layer's. This saves
+/// tracing its ray again.
 @if(SSR_APPROXIMATE) var<private> ssr_last_normal: vec3<f32>;
 @if(SSR_APPROXIMATE) var<private> ssr_last_reflection: vec4<f32>;
 
@@ -195,6 +188,11 @@ fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fra
     if (hit_fraction >= 0.999) {
         return ssr_sample_mirror(pbr_input, hit_distance);
     }
+    return ssr_trace_mirror(pbr_input, SSR_EDGE_RAY_LENGTH * hit_distance);
+}
+
+@if(SSR_APPROXIMATE)
+fn ssr_trace_mirror(pbr_input: pbr_types::PbrInput, max_distance: f32) -> vec4<f32> {
     if (any(ssr_last_normal != pbr_input.N)) {
         ssr_last_normal = pbr_input.N;
         ssr_last_reflection = vec4(0.0);
@@ -203,7 +201,7 @@ fn ssr_resolve_mirror(pbr_input: pbr_types::PbrInput, hit_distance: f32, hit_fra
             pbr_input.world_position.xyz,
             pbr_input.N,
             1.0,
-            SSR_EDGE_RAY_LENGTH * hit_distance,
+            max_distance,
         );
         if (result.hit) {
             ssr_last_reflection = ssr_hit_radiance(result.hit_uv);

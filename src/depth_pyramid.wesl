@@ -1,13 +1,13 @@
 //! Builds a mip chain of the nearest depth in each block of pixels, which reflection rays
-//! skip empty space with. Bevy uses reversed Z, so the nearest depth is the largest.
+//! skip empty space with.
 //!
 //! Level 0 is the depth prepass itself, so mip 0 of the texture holds level 1. The texture
 //! is padded so that every level is exactly half the size of the previous one, because the
 //! traversal finds cells by shifting pixel coordinates. The padding holds a depth of 0, the
 //! furthest.
 //!
-//! Each dispatch builds 4 levels, because every further dispatch would have to wait for
-//! the one before it.
+//! Each dispatch builds 4 levels, the most that the default limit on storage textures per
+//! shader stage allows. More dispatches would each have to wait for the one before.
 
 @if(FIRST_LEVELS)
 @group(0) @binding(0) var source_depth: texture_depth_2d;

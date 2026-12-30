@@ -23,8 +23,8 @@ import package::common::{
     ssr_view_z,
 };
 
-/// In texels of the level: 1/4 from the tent filters of the pyramid, which add up to
-/// 3/16 / (1 - 1/4) over many levels, and 1/6 from bilinear filtering, on average.
+/// In square texels of the level: 1/4 from the tent filters of the pyramid, which add up
+/// to 3/16 / (1 - 1/4) over many levels, and 1/6 from bilinear filtering, on average.
 const SSR_SAMPLE_VARIANCE: f32 = 0.42;
 
 /// `sqrt(SSR_SAMPLE_VARIANCE + 1/4)`, in texels. The 1/4 is from the samples of the final
@@ -47,6 +47,7 @@ const SSR_LEVEL_MARGIN: f32 = 3.75;
 /// In perspective views, lobes don't get any wider on screen past this.
 const SSR_FAR_DISTANCE: f32 = 1e7;
 
+/// Avoids dividing by 0. A tenth of this looks the same.
 const SSR_MIN_NDOTV: f32 = 0.05;
 
 /// √2 - 1, or half a mip level.
@@ -55,8 +56,6 @@ const SSR_FOOTPRINT_TOLERANCE: f32 = 0.41421356;
 /// Small enough that these only count if there's nothing better.
 const SSR_OTHER_SURFACE_WEIGHT: f32 = 1e-4;
 const SSR_OTHER_FOOTPRINT_WEIGHT: f32 = 1e-2;
-
-const SSR_DETAIL_MIN_PART: f32 = 0.25;
 
 struct SsrLobe {
     /// Relative to a flat surface with the same orientation and roughness.
@@ -92,7 +91,8 @@ struct SsrBlurLevel {
     /// The log2 of the blur width, premultiplied by `hit.a`.
     blur: f32,
     miss: f32,
-    /// How much of the level is on the pixel's surface. The next finer level takes over the rest.
+    /// The part of the level's share of the lobe that it can represent. The next finer level
+    /// takes over the rest.
     support: f32,
 }
 
@@ -208,24 +208,21 @@ fn ssr_footprint(
     return footprint;
 }
 
-/// The share of a lobe that mip level `k` represents.
-///
 /// A smooth GGX lobe at normal incidence is a 2D Student-t distribution with 2 degrees of
 /// freedom. That's a mixture of Gaussians, of which a share `exp(-(s / σ)²)` is narrower
-/// than `σ`.
-fn lobe_share(log2_scale: f32, k: u32, count: u32) -> f32 {
+/// than `σ`, where `s = √2 α`.
+fn lobe_share(log2_scale: f32, level: u32, count: u32) -> f32 {
     // The bottom of the level's range is half as wide, so the share below it is this one's
     // fourth power.
-    let below = exp(-exp2(2.0 * (log2_scale - f32(k) - 0.5)));
+    let below = exp(-exp2(2.0 * (log2_scale - f32(level) - 0.5)));
     let below_squared = below * below;
-    let top = select(1.0, below, k + 1u < count);
-    let bottom = select(0.0, below_squared * below_squared, k > 0u);
+    let top = select(1.0, below, level + 1u < count);
+    let bottom = select(0.0, below_squared * below_squared, level > 0u);
     return top - bottom;
 }
 
-/// Like above, plus the part of the coarser levels' shares that they can't represent.
-fn supported_lobe_share(log2_scale: f32, k: u32, count: u32, coarser_support: f32) -> f32 {
-    return mix(lobe_share(log2_scale, k, k + 1u), lobe_share(log2_scale, k, count), coarser_support);
+fn supported_lobe_share(log2_scale: f32, level: u32, count: u32, coarser_support: f32) -> f32 {
+    return mix(lobe_share(log2_scale, level, level + 1u), lobe_share(log2_scale, level, count), coarser_support);
 }
 
 /// In trace texels.
@@ -233,8 +230,9 @@ fn ssr_lobe_sigma(hit_distance: f32, view_z: f32, perceptual_roughness: f32) -> 
     return ssr_lobe_spread(perceptual_roughness) * ssr_lobe_reach(hit_distance, view_z);
 }
 
-/// The standard deviation of the Gaussian that is as wide at half maximum as the reflected
-/// GGX lobe at normal incidence, fitted to within 0.2% for α in (0, 1).
+/// The standard deviation of the Gaussian that is as wide at half maximum as the GGX lobe
+/// reflected at normal incidence, on a plane 1 unit away. Fitted to within 0.2% for α in
+/// (0, 1).
 fn ssr_lobe_spread(perceptual_roughness: f32) -> f32 {
     let alpha = min(perceptual_roughness * perceptual_roughness, 0.99);
     let alpha2 = alpha * alpha;

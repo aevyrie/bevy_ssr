@@ -32,7 +32,6 @@ import package::common::{
     SSR_OWN_RAY_FLAG,
 };
 import package::lobe::{
-    SSR_DETAIL_MIN_PART,
     ssr_reflects_alike,
     lobe_share,
     ssr_flat_lobe,
@@ -50,6 +49,7 @@ import package::lobe::{
 import package::ray::{ssr_raymarch, ssr_sample_ray};
 import package::upsample::{
     ssr_resolve_mirror,
+    ssr_trace_mirror,
     ssr_upsample_mirror,
     ssr_upsample_stochastic,
 };
@@ -63,14 +63,12 @@ import bevy_pbr::render::mesh_view_bindings::screen_space_ambient_occlusion_text
 @group(2) @binding(13) var ssr_blur_width: texture_2d<f32>;
 @group(2) @binding(15) var ssr_blur_environment: texture_2d<f32>;
 
-/// Where hits reach most of the screen, the tiles can't rule out faint pixels.
-const SSR_FAINT_HIT: f32 = 0.001;
-const SSR_FAINT_LIGHT: f32 = 0.002;
-
-/// Restoring the detail is one of the composite pass's most expensive steps.
+/// Restoring smaller parts too takes longer, and was no more accurate on average.
+const SSR_DETAIL_MIN_PART: f32 = 0.25;
 const SSR_DETAIL_MIN_VISIBLE: f32 = 0.1;
 
-/// Tracing rays for rubber and plastic too costs more, and flickers just as much.
+/// Tracing rays for rubber and plastic too made SSR take about 30% longer in a test scene, and
+/// only flickered slightly less.
 const SSR_OWN_RAY_MIN_ALBEDO: f32 = 0.1;
 
 @fragment
@@ -80,17 +78,6 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if any(in.position.xy < view.main_pass_viewport.xy) ||
         any(in.position.xy >= view.main_pass_viewport.xy + view.main_pass_viewport.zw) {
         return fragment;
-    }
-
-    @if(SSR_READ_TRACE && SSR_APPROXIMATE)
-    let blur_uv = (ssr_trace_coord(in.position.xy) + 0.5) / vec2<f32>(textureDimensions(ssr_blur_all));
-    @if(SSR_READ_TRACE && SSR_APPROXIMATE)
-    let blurred = textureSampleLevel(ssr_blur_all, color_sampler, blur_uv, 0.0);
-    @if(SSR_READ_TRACE && SSR_APPROXIMATE) {
-        if (blurred.a < SSR_FAINT_HIT && all(blurred.rgb <= SSR_FAINT_LIGHT * fragment.rgb)
-            && all(textureGather(3, ssr_blur_all, color_sampler, blur_uv) < vec4(SSR_FAINT_HIT))) {
-            return fragment;
-        }
     }
 
     // Sample the depth.
@@ -154,6 +141,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
     @if(SSR_READ_TRACE && SSR_APPROXIMATE) {
+        let blur_uv =
+            (ssr_trace_coord(frag_coord.xy) + 0.5) / vec2<f32>(textureDimensions(ssr_blur_all));
+        let blurred = textureSampleLevel(ssr_blur_all, color_sampler, blur_uv, 0.0);
         let packed_near_parts = textureGather(3, ssr_blur_environment, color_sampler, blur_uv);
         let is_smooth = packed_near_parts.w > 0.0 && ssr_first_ray_matches(frag_coord, pbr_input);
         let is_reflective = any(albedo >= vec3(SSR_OWN_RAY_MIN_ALBEDO));
@@ -174,16 +164,18 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    // Keep in sync with `environment_map_light`.
+    // https://google.github.io/filament/Filament.md.html#specularocclusion
     let occlusion = specular_occlusion * saturate(dot(F0, vec3(50.0 * 0.33)));
-    // The deferred lighting pass already added this.
-    var light = reflection.rgb - reflection.a * occlusion * albedo * environment;
+    // The deferred lighting pass already added this, so it must match `environment_map_light`.
+    let environment_light = occlusion * albedo * environment;
+    var light = reflection.rgb - reflection.a * environment_light;
     @if(STANDARD_MATERIAL_CLEARCOAT) {
         if (material.clearcoat > 0.0) {
             light = ssr_add_clearcoat(light, frag_coord, pbr_input, specular_occlusion);
         }
     }
-    // The light removed can slightly exceed what was added.
+    // With distance fog, or an interpolated `environment`, this can remove more light than was
+    // added.
     return vec4(max(fragment.rgb + fade * light, vec3(0.0)), fragment.a);
 }
 
@@ -200,7 +192,6 @@ struct SsrInterpolatedRays {
     hit_distance: f32,
     hit_fraction: f32,
     lobe: SsrLobe,
-    /// The sum is 1 if all of the texels match the pixel.
     weights: vec4<f32>,
     total_weight: f32,
 }
@@ -261,20 +252,21 @@ fn approximate_ssr(
     let needs_own_ray = abs(packed_near_parts) >= vec4(SSR_OWN_RAY_FLAG);
     var own_weight = 0.0;
     if (is_reflective) {
-        // Switching between the two would leave blocky edges that flicker in motion.
+        // Switching between the pixel's own ray and the blur would leave blocky edges that
+        // flicker in motion.
         let blend = fract(ssr_trace_coord(frag_coord.xy));
         let own = select(vec4(0.0), vec4(1.0), needs_own_ray);
         own_weight = mix(mix(own.w, own.z, blend.x), mix(own.x, own.y, blend.x), blend.y);
     }
     if (own_weight >= 0.999) {
-        return ssr_resolve_mirror(pbr_input, 0.0, 0.0);
+        return ssr_trace_mirror(pbr_input, 0.0);
     }
     let near_parts = abs(packed_near_parts) - select(vec4(0.0), vec4(SSR_OWN_RAY_FLAG), needs_own_ray);
     let interpolated = ssr_interpolate_blur(frag_coord, pbr_input, blur_uv, blurred, near_parts, is_smooth);
     if (own_weight <= 0.001) {
         return interpolated;
     }
-    return mix(interpolated, ssr_resolve_mirror(pbr_input, 0.0, 0.0), own_weight);
+    return mix(interpolated, ssr_trace_mirror(pbr_input, 0.0), own_weight);
 }
 
 @if(SSR_READ_TRACE && SSR_APPROXIMATE)
@@ -347,6 +339,8 @@ fn ssr_restore_detail(
     level: SsrBlurLevel,
     fade: f32,
 ) -> SsrBlurLevel {
+    // The share of the lobe that is narrower than about 2/3 of a trace texel (one standard
+    // deviation), which is too sharp to interpolate.
     let visible = fade * exp(-1.5 * footprint.own_width_scale * footprint.own_width_scale);
     let sharp = saturate((visible - SSR_DETAIL_MIN_VISIBLE) / (1.0 - SSR_DETAIL_MIN_VISIBLE));
     var own = vec4(0.0);
@@ -377,7 +371,7 @@ fn ssr_first_ray_matches(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput) 
     return ssr_reflects_alike(texel, textureLoad(ssr_trace_texture, texel, 0), pbr_input);
 }
 
-/// https://google.github.io/filament/Filament.md.html#lighting/imagebasedlights/clearcoat
+/// Must match `environment_map_light_clearcoat`.
 @if(STANDARD_MATERIAL_CLEARCOAT)
 fn ssr_add_clearcoat(
     base: vec3<f32>,

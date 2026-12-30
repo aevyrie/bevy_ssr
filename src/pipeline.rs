@@ -1,4 +1,5 @@
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
     asset::{AssetServer, Assets, Handle, load_embedded_asset},
     core_pipeline::{
         FullscreenShader,
@@ -15,8 +16,8 @@ use bevy::{
     image::Image,
     log::warn_once,
     pbr::{
-        AreaLightLuts, Bluenoise, DfgLut, MeshPipeline, MeshPipelineViewLayoutKey,
-        MeshPipelineViewLayouts, ViewKeyCache,
+        AreaLightLuts, DfgLut, MeshPipeline, MeshPipelineViewLayoutKey, MeshPipelineViewLayouts,
+        ViewKeyCache,
     },
     prelude::{Deref, DerefMut, default},
     render::{
@@ -24,7 +25,7 @@ use bevy::{
             AddressMode, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingType,
             CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
             ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, FilterMode, FragmentState,
-            MipmapFilterMode, PipelineCache, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+            PipelineCache, RenderPipelineDescriptor, Sampler, SamplerBindingType,
             SamplerDescriptor, ShaderStages, SpecializedRenderPipeline, SpecializedRenderPipelines,
             StorageTextureAccess, TextureFormat, TextureSampleType, binding_types,
         },
@@ -34,7 +35,7 @@ use bevy::{
     shader::Shader,
 };
 
-use crate::{ScreenSpaceReflectionsUniform, history::SsrHistorySource};
+use crate::ScreenSpaceReflectionsUniform;
 
 /// Identifies the pipeline that composites reflections for a view.
 ///
@@ -45,9 +46,12 @@ pub struct ScreenSpaceReflectionsPipelineId(pub CachedRenderPipelineId);
 #[derive(Component, Deref, DerefMut)]
 pub struct ScreenSpaceReflectionsTracePipelineId(pub CachedRenderPipelineId);
 
-/// Of the `BlurFar`, `BlurWide` and `Blur` passes.
-#[derive(Component, Deref, DerefMut)]
-pub struct ScreenSpaceReflectionsBlurPipelineIds(pub [CachedRenderPipelineId; 3]);
+#[derive(Component)]
+pub struct ScreenSpaceReflectionsBlurPipelineIds {
+    pub far: CachedRenderPipelineId,
+    pub wide: CachedRenderPipelineId,
+    pub blur: CachedRenderPipelineId,
+}
 
 /// See the fragment shader in `trace.wesl` for the layout.
 pub(crate) const SSR_TRACE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Rgba32Uint;
@@ -120,8 +124,8 @@ impl ScreenSpaceReflectionsPipelineKey {
     }
 }
 
-/// Each pass binds only what it reads, because devices may support no more than 16 sampled
-/// textures per shader stage.
+/// A single layout for all passes could exceed the 16 sampled textures per shader stage that
+/// some devices are limited to.
 #[derive(Clone, Copy)]
 pub(crate) enum SsrBindings {
     Trace { sample_history: bool },
@@ -271,21 +275,16 @@ impl SsrBindGroupLayouts {
     }
 }
 
-/// Which of Bevy's feature-gated lookup textures are available, for the shader
-/// defs of the shaders imported from Bevy.
 #[derive(Resource, Clone, Copy)]
 pub(crate) struct SsrBevyFeatures {
-    bluenoise_texture: bool,
     dfg_lut: bool,
     area_light_luts: bool,
 }
 
 impl SsrBevyFeatures {
-    /// Detects the features that Bevy was built with, which a crate outside of
-    /// Bevy can't check with `cfg!`.
-    ///
-    /// Bevy inserts placeholder textures for disabled features. The shader defs
-    /// must match the bound textures.
+    /// Crates outside of Bevy can't check its features with `cfg!`. The shader
+    /// defs must match the bound textures, which are placeholders for disabled
+    /// features.
     pub(crate) fn detect(main_world: &World, render_world: &World) -> Self {
         let images = main_world.resource::<Assets<Image>>();
         let label = |handle: &Handle<Image>| {
@@ -294,9 +293,6 @@ impl SsrBevyFeatures {
                 .and_then(|image| image.texture_descriptor.label)
         };
         Self {
-            bluenoise_texture: render_world
-                .get_resource::<Bluenoise>()
-                .is_some_and(|bluenoise| label(&bluenoise.texture) == Some("bluenoise")),
             dfg_lut: render_world
                 .get_resource::<DfgLut>()
                 .is_some_and(|lut| lut.texture != Handle::default()),
@@ -391,7 +387,6 @@ pub(crate) fn init_screen_space_reflections_pipeline(
         address_mode_v: AddressMode::ClampToEdge,
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
-        mipmap_filter: MipmapFilterMode::Nearest,
         ..default()
     });
 
@@ -567,7 +562,7 @@ pub fn prepare_ssr_pipelines(
         Entity,
         &ExtractedView,
         &ScreenSpaceReflectionsUniform,
-        Has<SsrHistorySource>,
+        Has<TemporalAntiAliasing>,
         Has<DepthPrepass>,
         Has<DepthPrepassDoubleBuffer>,
         Has<DeferredPrepass>,
@@ -600,6 +595,7 @@ pub fn prepare_ssr_pipelines(
             pass: ScreenSpaceReflectionsPass::Composite,
         };
         let max_textures = render_device.limits().max_sampled_textures_per_shader_stage as usize;
+        // No other pass binds more textures than the composite pass.
         let texture_count = ssr_pipeline.sampled_texture_count(key);
         if texture_count > max_textures {
             warn_once!(
@@ -631,15 +627,15 @@ pub fn prepare_ssr_pipelines(
         }
 
         if key.approximate {
-            let blur_pipeline_ids = [
-                ScreenSpaceReflectionsPass::BlurFar,
-                ScreenSpaceReflectionsPass::BlurWide,
-                ScreenSpaceReflectionsPass::Blur,
-            ]
-            .map(|pass| pipelines.specialize(&pipeline_cache, &ssr_pipeline, key.for_pass(pass)));
+            let mut specialize =
+                |pass| pipelines.specialize(&pipeline_cache, &ssr_pipeline, key.for_pass(pass));
             commands
                 .entity(entity)
-                .insert(ScreenSpaceReflectionsBlurPipelineIds(blur_pipeline_ids));
+                .insert(ScreenSpaceReflectionsBlurPipelineIds {
+                    far: specialize(ScreenSpaceReflectionsPass::BlurFar),
+                    wide: specialize(ScreenSpaceReflectionsPass::BlurWide),
+                    blur: specialize(ScreenSpaceReflectionsPass::Blur),
+                });
         } else {
             commands
                 .entity(entity)
@@ -661,13 +657,8 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
     type Key = ScreenSpaceReflectionsPipelineKey;
 
     fn specialize(&self, key: Self::Key) -> RenderPipelineDescriptor {
-        // Not `SCREEN_SPACE_REFLECTIONS`: that's Bevy's own SSR, whose settings
-        // are in the view bind group. This plugin's are in its own.
         let mut shader_defs = vec!["DEPTH_PREPASS".into(), "DEFERRED_PREPASS".into()];
 
-        // Bevy's deferred lighting pass applies SSAO to the environment map's
-        // specular light. This pass replaces that light, so it needs the same
-        // occlusion.
         if key
             .mesh_pipeline_view_key
             .contains(MeshPipelineViewLayoutKey::SCREEN_SPACE_AMBIENT_OCCLUSION)
@@ -727,9 +718,8 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
             shader_defs.push("SSR_BLUR_FAR".into());
         }
 
-        if self.bevy_features.bluenoise_texture {
-            shader_defs.push("BLUE_NOISE_TEXTURE".into());
-        }
+        // `Cargo.toml` enables Bevy's `bluenoise_texture` feature.
+        shader_defs.push("BLUE_NOISE_TEXTURE".into());
         if self.bevy_features.dfg_lut {
             shader_defs.push("DFG_LUT".into());
         }
@@ -740,9 +730,7 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
         #[cfg(not(target_family = "wasm"))]
         shader_defs.push("USE_DEPTH_SAMPLERS".into());
 
-        // Bevy's deferred lighting pass always enables this too, so the
-        // clearcoat's environment light that this pass replaces matches what
-        // was added.
+        // Must match Bevy's deferred lighting pass, whose light this pass replaces.
         shader_defs.push("STANDARD_MATERIAL_CLEARCOAT".into());
 
         let (label, shader) = match key.pass {

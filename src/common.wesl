@@ -16,7 +16,7 @@ import package::raymarch::{clamp_depth_uv, is_orthographic};
     render::{clustered_forward, pbr_lighting as lighting, pbr_types},
 };
 
-/// See the `ScreenSpaceReflections` Rust struct.
+/// Must match `ScreenSpaceReflectionsUniform` in `lib.rs`.
 struct ScreenSpaceReflectionsSettings {
     min_perceptual_roughness: f32,
     min_perceptual_roughness_fully_active: f32,
@@ -31,7 +31,6 @@ struct ScreenSpaceReflectionsSettings {
     use_secant: u32,
     depth_pyramid_max_steps: u32,
     trace_block_size: u32,
-    /// A boolean converted to a `u32`.
     approximate: u32,
 }
 
@@ -48,8 +47,9 @@ struct ScreenSpaceReflectionsSettings {
 
 @group(2) @binding(9) var<uniform> ssr_settings: ScreenSpaceReflectionsSettings;
 
-/// X is the squared distance that hits still reach at the tile. Y is the log2 of the least
-/// blur width of the hits in it and the adjacent tiles, before scaling by roughness.
+/// X is the squared distance that hits still reach at the tile, in trace texels. Y is the
+/// log2 of the least blur width of the hits in it and the adjacent tiles, relative to level
+/// 0's, before scaling by roughness and N·V.
 @group(2) @binding(10) var ssr_tile_reach: texture_2d<f32>;
 
 /// In trace texels. Must match `SSR_TILE_SIZE` in `prepare.rs`.
@@ -76,7 +76,6 @@ const SSR_MIRROR_END: f32 = 0.2;
 /// Larger than the part of a lobe that it's added to; see `SsrBlurOutput`.
 const SSR_OWN_RAY_FLAG: f32 = 2.0;
 
-/// Keeps a single bright pixel from dominating an average.
 fn ssr_brightness_weight(color: vec3<f32>) -> f32 {
     return 1.0 / (1.0 + max(max(color.r, color.g), color.b));
 }
@@ -141,8 +140,7 @@ fn ssr_trace_offset() -> vec2<i32> {
     @if(SSR_APPROXIMATE)
     { return vec2(scale / 2); }
     let index = i32(globals.frame_count % u32(scale * scale));
-    let x = index % scale;
-    return vec2(x, (index / scale + x) % scale);
+    return vec2(index % scale, index / scale);
 }
 
 fn ssr_trace_texel_to_pixel(texel: vec2<i32>) -> vec2<i32> {
@@ -242,10 +240,10 @@ fn ssr_blue_noise(pixel: vec2<f32>) -> vec4<f32> {
     );
 }
 
-/// This is a XOR-sum of products with large primes, to decorrelate the seed from
-/// the screen-space coordinates and frame count, avoiding visible "crawling"
-/// artifacts.
 fn ssr_noise_seed(pixel: vec2<f32>) -> u32 {
+    // We use a XOR-sum of products with large primes to decorrelate the
+    // seed from the screen-space coordinates and frame count, avoiding
+    // visible "crawling" artifacts.
     return (u32(pixel.x) * 2131358057u) ^
         (u32(pixel.y) * 3416869721u) ^
         (globals.frame_count * 1199786941u);

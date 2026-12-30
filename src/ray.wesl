@@ -38,10 +38,9 @@ import package::raymarch::{
     ndc_to_depth_uv,
 };
 
-/// Alpha is 0 where there's no history, or nothing was drawn.
+/// Alpha is 0 if there's no history.
 @group(2) @binding(14) var ssr_history_texture: texture_2d<f32>;
 
-/// The depth prepass that the history was drawn with.
 @group(2) @binding(16) var ssr_previous_depth_texture: texture_depth_2d;
 @group(2) @binding(17) var<uniform> ssr_previous_view: PreviousViewUniforms;
 
@@ -60,23 +59,17 @@ fn ssr_history_position(hit_uv: vec2<f32>) -> vec2<f32> {
     return 0.5 * position;
 }
 
-/// The view-space depth that the hit point had in the previous frame.
 fn ssr_previous_view_z(hit_uv: vec2<f32>) -> f32 {
     let clip = ssr_previous_view.clip_from_world * vec4(ssr_world_position(hit_uv), 1.0);
     return ssr_view_z(clip.z / clip.w);
 }
 
 struct SsrHistoryCoverage {
-    /// Whether the history shows the hit surface at all.
-    any: bool,
-    /// Whether it shows nothing else.
-    all: bool,
+    shows_surface: bool,
+    shows_only_surface: bool,
 }
 
-/// Compares depths, because the history can show an object that has since moved away from
-/// in front of the hit.
 fn ssr_history_coverage(position: vec2<f32>, view_z: f32) -> SsrHistoryCoverage {
-    // The nearest 2x2 pixels.
     let first_pixel = vec2<i32>(floor(2.0 * position - 0.5));
     var nearest = -1e30;
     var farthest = 1e30;
@@ -87,8 +80,8 @@ fn ssr_history_coverage(position: vec2<f32>, view_z: f32) -> SsrHistoryCoverage 
         farthest = min(farthest, z);
     }
     let thickness = ssr_settings.thickness;
-    // On a slope, depths between the pixels are on the surface too.
     return SsrHistoryCoverage(
+        // On a slope, any depth between those of the nearest 2x2 pixels is on the surface.
         farthest - thickness <= view_z && view_z <= nearest + thickness,
         nearest - view_z <= thickness && view_z - farthest <= thickness,
     );
@@ -108,7 +101,7 @@ fn ssr_clamp_history_position(position: vec2<f32>) -> vec2<f32> {
 fn ssr_history(hit_uv: vec2<f32>) -> vec4<f32> {
     let position = ssr_history_position(hit_uv);
     if (ssr_is_in_history(position) &&
-        !ssr_history_coverage(position, ssr_previous_view_z(hit_uv)).any) {
+        !ssr_history_coverage(position, ssr_previous_view_z(hit_uv)).shows_surface) {
         return vec4(0.0);
     }
     let uv = ssr_clamp_history_position(position) / vec2<f32>(textureDimensions(ssr_history_texture));
@@ -133,7 +126,7 @@ fn sample_specular_brdf(wo: vec3<f32>, roughness: f32, F0: vec3<f32>, urand: vec
     let F = lighting::F_Schlick_vec(F0, 1.0, VdotH);
 
     // Height-correlated Smith G2 / G1(V), except that the sampler leaves out
-    // directions below the surface, which scales N·V by `k` in the PDF; see
+    // some directions below the surface, which scales N·V by `k` in the PDF; see
     // `ggx_vndf_pdf`.
     let a2 = roughness * roughness;
     let s = 1.0 + length(wo - N * dot(wo, N));
@@ -198,9 +191,6 @@ fn ssr_sample_ray(pbr_input: pbr_types::PbrInput, pixel: vec2<f32>) -> SsrRay {
     return SsrRay(tangent_to_world * brdf_sample.wi, brdf_sample.value_over_pdf, pdf, raymarch_jitter);
 }
 
-/// Next to a silhouette, bilinear depth blends in the nearer object, and rays can hit
-/// the texel they start in.
-///
 /// A `max_distance` of 0 is unlimited.
 fn ssr_raymarch(
     R_world: vec3<f32>,
@@ -212,8 +202,8 @@ fn ssr_raymarch(
     var raymarch = ssr_raymarch_setup(R_world, P_world, jitter);
     if (max_distance > 0.0) {
         let end_cs = position_world_to_ndc(P_world + R_world * max_distance);
-        // Behind the camera, the depth is negative, and the ray leaves the view
-        // first.
+        // The depth is negative behind a perspective camera, and past an orthographic view's
+        // far plane. The ray leaves the view before either.
         if (end_cs.z > 0.0) {
             let delta_cs = raymarch.ray_end_cs - raymarch.ray_start_cs;
             let end_t = dot(end_cs.xy - raymarch.ray_start_cs.xy, delta_cs.xy)
@@ -242,6 +232,7 @@ fn ssr_is_self_intersection(hit_uv: vec2<f32>, R: vec3<f32>, P: vec3<f32>, N: ve
     let ray_height = distance(ssr_world_position(hit_uv), P) * dot(R, N);
     // The depth is only exact at the texel's center.
     let surface_height = dot(ssr_world_position(center_uv) - P, N);
+    // Self-intersections are at a height near 0, and real hits at the ray's height or above.
     return surface_height < 0.25 * ray_height;
 }
 

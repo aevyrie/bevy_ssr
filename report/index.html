@@ -154,8 +154,8 @@ footer a{color:#fff}
 <section class="band alt" id="changes"><div class="wrap">
   <h2>What changed</h2>
   <div class="limits">
-    <div><h3>Hi-Z ray march</h3><p>A pyramid of nearest depths lets the ray skip empty space in large steps, then march finely near surfaces. At the same cost it finds thin and distant hits the fixed-step march stepped over. It is an accuracy feature, not a speed-up.</p></div>
-    <div><h3>Trace resolution</h3><p>Rays are traced at full, half or quarter resolution; half is the default. The final pass rebuilds each full-resolution pixel from the rays around it.</p></div>
+    <div><h3>Hi-Z ray march</h3><p>A pyramid of nearest depths lets the ray skip empty space in large steps, then march finely near surfaces. It finds thin and distant hits that the fixed-step march steps over, for 20 to 25% more GPU time in two test scenes. It is an accuracy feature, not a speed-up.</p></div>
+    <div><h3>Trace resolution</h3><p>Rays are traced at full, half or quarter resolution; quarter is the default. The final pass rebuilds each full-resolution pixel from the rays around it.</p></div>
     <div><h3>Approximate mode, the default</h3><p>One mirror ray per traced pixel, blurred with a GGX-shaped kernel whose width follows the cone of reflected directions at the distance the rays went, stretched along the surface's normal as on a wet road. No noise, and it works without temporal antialiasing. Stochastic stays as an option.</p></div>
     <div><h3>Clear coat (upstream bug)</h3><p>With SSR on, the deferred pass leaves all environment reflections to the SSR pass, which was compiled without clear coat support, so clear-coated paint lost its sharp coat reflections. The SSR pass now adds them, using the traced hits.</p></div>
     <div><h3>Runs after the opaque pass</h3><p>SSR now runs once everything opaque is drawn, so it reflects what the forward pass draws too, such as lamps and glowing strips. The bright patch on the showroom floor, which Cycles also shows, was missing before.</p></div>
@@ -174,9 +174,9 @@ footer a{color:#fff}
   <p>Total GPU time of the reflection passes, median over frames, at 2560&times;1440. Measured on an Apple silicon Mac (Metal) on AC power with a CPU load of about 2. Apple GPUs overlap passes, so only totals are exact.</p>
   <div class="tw"><table>
     <tr><th>Scene</th><th>Trace resolution</th><th>Approximate</th><th>Stochastic</th></tr>
-    <tr><td>Helmet, metal floor</td><td>Half (default)</td><td class="n">5.5 ms</td><td class="n">3.0&ndash;5.4 ms *</td></tr>
+    <tr><td>Helmet, metal floor</td><td>Half</td><td class="n">5.5 ms</td><td class="n">3.0&ndash;5.4 ms *</td></tr>
     <tr><td>Helmet, metal floor</td><td>Full</td><td class="n">14.2 ms *</td><td class="n">11.0 ms *</td></tr>
-    <tr><td>Car showroom</td><td>Half (default)</td><td class="n">7.4 ms</td><td class="n">5.3 ms *</td></tr>
+    <tr><td>Car showroom</td><td>Half</td><td class="n">7.4 ms</td><td class="n">5.3 ms *</td></tr>
   </table></div>
   <p class="cap">* From the previous build, not timed again since. The car was timed without the parallax correction; in a motorcycle scene in the same showroom, that added 0.2&nbsp;ms to the reflection passes. With temporal antialiasing on, copying the last frame adds about 0.1&nbsp;ms, not included here.</p>
   <p style="margin-top:28px">Roughly where approximate mode's time goes, at half resolution:</p>

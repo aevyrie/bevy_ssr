@@ -59,15 +59,8 @@ import package::lobe::{
 @group(2) @binding(12) var ssr_blur_wide_hit: texture_2d<f32>;
 @group(2) @binding(13) var ssr_blur_wide_width: texture_2d<f32>;
 
-/// Relative to the change in depth over one texel. Less than this is mostly rounding
-/// error.
-const SSR_FILL_MIN_COVERED: f32 = 0.25;
-
 /// In texels of the level.
-@if(!SSR_BLUR_WIDE)
 const SSR_SAMPLE_SPACING: f32 = 2.0;
-@if(SSR_BLUR_WIDE)
-const SSR_SAMPLE_SPACING: f32 = 1.0;
 
 /// How far the samples reach to either side along the long axis, in standard
 /// deviations. That's 98.8% of a Gaussian in the wide blur, and 95.4% in the
@@ -93,8 +86,8 @@ struct SsrBlurOutput {
     /// lobe that all levels cover.
     @location(2) width: vec4<f32>,
     /// The environment map's light along the mirror direction. Alpha is the part of
-    /// the lobe that `near` covers. It's negative if this texel can't be
-    /// interpolated with the next ones; see `ssr_reflects_alike`. `SSR_OWN_RAY_FLAG` is
+    /// `all` that `near` covers. It's negative if this texel can't be
+    /// interpolated with the next ones. `SSR_OWN_RAY_FLAG` is
     /// added to its magnitude if the pixels here should trace their own rays.
     @location(3) environment: vec4<f32>,
 }
@@ -114,7 +107,8 @@ struct SsrBlurPlane {
     is_flat: bool,
 }
 
-/// In trace texels. Smaller ones look the same, but take more samples.
+/// In trace texels. Must match the texture sizes in `prepare.rs`. Smaller ones look the
+/// same, but take more samples.
 @if(SSR_BLUR_FAR)
 const SSR_BLUR_SCALE: i32 = 4;
 @if(SSR_BLUR_WIDE && !SSR_BLUR_FAR)
@@ -207,7 +201,6 @@ const SSR_EDGE_RAY_MAX_ROUGHNESS: f32 = 0.3;
 @if(!SSR_BLUR_WIDE)
 fn ssr_needs_own_ray(texel: vec2<i32>, pbr_input: pbr_types::PbrInput) -> bool {
     let last = vec2<i32>(textureDimensions(ssr_trace_texture)) - 1;
-    // The corners of the 5x5 texels around this one.
     var is_other: vec4<bool>;
     for (var i = 0; i < 4; i += 1) {
         let corner = clamp(texel + 4 * vec2(i & 1, i >> 1u) - 2, vec2(0), last);
@@ -295,11 +288,12 @@ fn ssr_interpolate_wide(pbr_input: pbr_types::PbrInput, footprint: SsrFootprint)
     return SsrBlurLevel(hit / match_weight, width.x, width.y, width.z);
 }
 
-/// Samples alternate sides to hide texel edges. In the wide blur, that would leave ripples
-/// next to bright lights. Instead, it samples halfway between texels where the lobe is
-/// long, which also takes about 40% less time.
+/// Samples alternate sides, because a line of them flickers slightly more. In the wide blur,
+/// that would leave ripples next to bright lights, so it does sample along a line. Where the
+/// lobe is long, each of those samples reads two texels, which takes about 40% less time.
 fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_support: f32) -> SsrBlurLevel {
-    // The far blur's samples reach past the adjacent tiles.
+    // `least_blur` only includes the adjacent tiles. The far blur's samples reach past those,
+    // and the others' only do at grazing angles.
     @if(!SSR_BLUR_FAR) {
         let tile = vec2<i32>(footprint.trace_uv * footprint.trace_size) / SSR_TILE_SIZE;
         let least_blur = textureLoad(ssr_tile_reach, tile, 0).y + footprint.spread_log2;
@@ -354,8 +348,8 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
         let span = gaussian_cdf((vec2(t) + vec2(-0.5, 0.5) * spacing) / along_sigma);
         let weight = span.y - span.x;
         let middle = t;
-        // Each sample reads two texels. Halfway between them, both would count the same, and
-        // bright lights would show a grid of steps that stays in place on screen.
+        // Halfway between two texels, both would count the same, and bright lights would show
+        // a grid of steps that stays in place on screen.
         if (between_texels) {
             let first_part = gaussian_cdf(vec2(t / along_sigma)).x - span.x;
             t += spacing * (0.25 - 0.5 * first_part / max(weight, 1e-6));
@@ -372,9 +366,8 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
         var reflection = textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(k));
         covered += weight * distance_sample.y;
         let off_plane = ssr_depth_off_plane(plane, distance_sample, offset);
-        if (off_plane > SSR_FILL_MIN_COVERED * depth_change) {
-            let on_surface = saturate(
-                (1.0 - off_plane / depth_change) / (1.0 - SSR_FILL_MIN_COVERED));
+        if (off_plane > 0.0) {
+            let on_surface = saturate(1.0 - off_plane / depth_change);
             let traced_fraction = distance_sample.y;
             reflection *= on_surface;
             distance_sample *= on_surface;
@@ -388,7 +381,9 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
                 reflection += fill_part * textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(next_level));
                 distance_sample += fill_part * fill;
             }
-            // Use the environment map for what's still missing.
+            // Without the environment map for the floor hidden behind an object, there's a
+            // vertical edge above the object's sides. The finer levels are less accurate and
+            // flicker more with it.
             @if(SSR_BLUR_FAR) {
                 if (t * footprint.cos_axis_to_incidence < 0.0) {
                     distance_sample.y = max(distance_sample.y, traced_fraction);
@@ -407,6 +402,10 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
             // A ray that lands `d` before the contact point appears at an elevation of
             // atan(d tan(e) / own_contact_distance). Integrate between the sample's ends, because
             // its center alone loses light close to the contact point.
+            //
+            // The last term of `seen` is 0 on flat surfaces. On curved ones, the axis can point
+            // away from the plane of incidence, and the elevation alone would underestimate the
+            // distance `t`, which flickers in motion.
             let middle_distance = contact_distance + (t - middle) * footprint.cos_axis_to_incidence;
             let ends = max(vec2(middle_distance) + vec2(-0.5, 0.5) * spacing, vec2(0.0));
             let seen = own_contact_distance / (footprint.tan_elevation * footprint.cos2_elevation * along_sigma)

@@ -6,12 +6,9 @@
 //! * x: the distance to where the hit object touches the surface, in texels of the
 //!   trace texture, times the hit fraction.
 //! * y: the fraction of the texel that was traced.
-//! * z: the log2 of the blur width, before scaling by the surface's roughness, times
-//!   the hit fraction.
+//! * z: the log2 of the blur width relative to level 0's, before scaling by the
+//!   surface's roughness and N·V, times the hit fraction.
 //! * w: the surface's depth (see `ssr_plane_depth`), times y.
-//!
-//! Blending several surfaces would give a depth that matches none of them, and the blur
-//! would reject the whole texel, which darkens reflections next to objects.
 
 import package::common::{SSR_DEPTH_PRECISION, SSR_TILE_SIZE};
 
@@ -76,8 +73,8 @@ fn main(
         atomicMax(&max_sharpness_bits, bitcast<u32>(sharpness));
         workgroupBarrier();
         if (local_index == 0u) {
-            // The reach is 4 times the distance, chosen empirically: past that, the
-            // blur changes a pixel by at most 1/255.
+            // The reach is 4 times the distance, chosen empirically: blurring past that changed
+            // the test scenes by at most 1/255. Very bright lights can lose more.
             let reach = 4.0 * bitcast<f32>(atomicLoad(&max_contact_distance_bits));
             let least_blur = MAX_BLUR - bitcast<f32>(atomicLoad(&max_sharpness_bits));
             textureStore(tile_destination, workgroup_id.xy, vec4(reach * reach, least_blur, 0.0, 0.0));
@@ -118,10 +115,10 @@ fn downsample_reflection(global_id: vec3<u32>) {
     let most_coverages = max(max(source.coverages[0], source.coverages[1]), max(source.coverages[2], source.coverages[3]));
     let most_coverage = max(max(most_coverages.x, most_coverages.y), max(most_coverages.z, most_coverages.w));
 
-    // 20 is the sum of the squared offsets along an axis.
     let column_sums = source.depths * vec4(1.0);
     let row_sums = vec4(1.0) * source.depths;
     let mean_depth = dot(column_sums, vec4(1.0)) / 16.0;
+    // 20 is the sum of the squared offsets along one axis, over all 16 texels.
     let least_squares_gradient = vec2(dot(column_sums, OFFSETS_FROM_CENTER), dot(row_sums, OFFSETS_FROM_CENTER)) / 20.0;
     var nearest = -1e9;
     var furthest = 1e9;
@@ -144,6 +141,9 @@ fn downsample_reflection(global_id: vec3<u32>) {
             distance_sum += 0.25 * textureSampleLevel(distance_source, linear_sampler, uv, 0.0);
         }
     } else if (most_coverage > 0.0) {
+        // Blending several surfaces would give a depth that matches none of them, and the
+        // blur would reject the whole texel, which darkens reflections next to objects.
+        // Keeping the nearest surface instead of the furthest flickers more in motion.
         let weights = furthest_surface_weights(source);
         for (var row = 0; row < 4; row += 1) {
             let row_weights = weights[row] * TENT_WEIGHTS * TENT_WEIGHTS[row];
@@ -169,7 +169,7 @@ fn quads_to_rows(quads: array<vec4<f32>, 4>) -> mat4x4<f32> {
 }
 
 /// This only indexes matrices and vectors by loop counters, which unroll. A version that
-/// indexed arrays by the furthest texel took more than twice as long.
+/// indexed arrays by the furthest texel took about twice as long.
 fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
     var furthest_depth = 1e9;
     var column_mask = vec4(0.0);
@@ -191,8 +191,6 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
     let x_offsets = source.x - dot(source.x, column_mask);
     let y_offsets = source.y - dot(source.y, row_mask);
 
-    // Two neighbors give the plane's gradient along an axis, unless one of them is on
-    // another surface.
     let row_depths = source.depths * row_mask;
     let column_depths = column_mask * source.depths;
     let row_reliable = source.coverages * row_mask > vec4(0.0);
@@ -203,6 +201,7 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
     let y_gradients = select(vec3(0.0), column_depths.yzw - column_depths.xyz, y_reliable);
     let found_pair = any(x_reliable | y_reliable);
 
+    // Neighbors on different surfaces give a wrong gradient, so one pair isn't enough.
     var gradient = vec2(0.0);
     var best_score = -1.0;
     let coverage = dot(source.coverages * vec4(1.0), vec4(1.0));
@@ -215,8 +214,8 @@ fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
                 let residuals = source.depths[row] - furthest_depth - candidate.x * x_offsets - candidate.y * y_offsets[row];
                 score += dot(source.coverages[row], saturate(2.0 - abs(residuals) / tolerance));
             }
-            // Prefer flat ones. A steep one can connect two surfaces, which darkens the
-            // reflections on floors next to objects.
+            // A steep candidate can connect two surfaces, which darkens the reflections on
+            // floors next to objects.
             score -= coverage * length(candidate) / max(abs(furthest_depth), 1e-6);
             if (score > best_score) {
                 best_score = score;

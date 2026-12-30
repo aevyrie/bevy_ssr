@@ -280,7 +280,7 @@ impl<'a> BlurPasses<'a> {
         pyramid_pipelines: &SsrReflectionPyramidPipelines,
         tile_pipelines: &SsrTilePipelines,
     ) -> Option<Self> {
-        let [far, wide, blur] = **pipeline_ids;
+        let ScreenSpaceReflectionsBlurPipelineIds { far, wide, blur } = *pipeline_ids;
         let [dilate_x, dilate_y] = tile_pipelines.ids;
         Some(Self {
             textures,
