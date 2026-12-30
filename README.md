@@ -88,7 +88,7 @@ With `SSR_SHOT=<png path>`, it queues for the GPU, renders offscreen, saves an i
 window, and doesn't queue. It uses the same assets as the example. The `car` scene also needs
 `scenes/free_1975_porsche_911_930_turbo.glb` in them, which isn't one of Bevy's.
 
-Switches, such as `SSR_STILL`, are on when set to anything but `0`. A value that it can't read is an error.
+Switches, such as `SSR_STILL`, are on when set to anything but `0` or an empty string. A value that it can't read is an error.
 
 | Variable | |
 |---|---|
@@ -97,7 +97,7 @@ Switches, such as `SSR_STILL`, are on when set to anything but `0`. A value that
 | `SSR_CUBE_TURN` | quarter turns of the cube's texture, -1 by default |
 | `SSR_COL_ROUGHNESS`, `SSR_COL_REFLECTANCE`, `SSR_COL_COLOR`, `SSR_COL_ENV` | `columns`: the plane's material, and the column's and the environment's colors, as `r,g,b` |
 | `SSR_CAR_T`, `SSR_CAR_LOOK`, `SSR_CAR_METALLIC`, `SSR_NO_SPOTS` | `car`: the time along its camera moves, its own tonemapping and field of view, metallic paint, and no spotlights |
-| `LF_CAM`, `LF_LOOK`, `LF_LAMP` | `car`: the camera's position and target, as `x,y,z`, and the lamps' radius |
+| `LF_CAM`, `LF_LOOK`, `LF_LAMP` | `car`: the camera's position and target, as `x,y,z`, which only work together, and the lamps' radius |
 | `SSR_GPU_TIMING`, `SSR_TIMING_WINDOW` | prints each pass's GPU time, over this many frames (600) |
 
 These work only with `SSR_SHOT`, as do the `SSR_MODEL` values other than `columns` and `car`:

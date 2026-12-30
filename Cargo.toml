@@ -2,17 +2,19 @@
 name = "bevy_ssr"
 version = "0.1.0"
 edition = "2024"
+# Keep in sync with harness/Cargo.toml and README.md.
 rust-version = "1.100.0"
 publish = false
 description = "Screen-space reflections for Bevy, with a Hi-Z depth pyramid and noise-free rough reflections"
 license = "MIT OR Apache-2.0"
 
+# Keep each Bevy revision and its features in sync with harness/Cargo.toml, and the revision with
+# README.md.
 [dependencies]
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bluenoise_texture"] }
 
-# Keep in sync with harness/Cargo.toml.
 [dev-dependencies]
-bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bevy_feathers", "jpeg", "free_camera"] }
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "d27c313cff6934fa9e178d40e3627a17a7c9e2a4", features = ["bevy_feathers"] }
 
 # Keep in sync with harness/Cargo.toml.
 [lints.clippy]

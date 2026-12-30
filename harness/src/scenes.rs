@@ -1,4 +1,4 @@
-//! The scenes that the example doesn't have.
+//! The `mixed` and `columns` scenes.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -24,8 +24,6 @@ pub enum Model {
 }
 
 impl Model {
-    /// Without `SSR_SHOT`, only `Columns` and `Car` have an effect, because
-    /// `capture::apply_settings` shows the others.
     pub fn from_env() -> Self {
         env::choice(
             "SSR_MODEL",

@@ -1,9 +1,9 @@
-//! The car showroom from the lens flare evaluation (`SSR_MODEL=car`).
+//! The car showroom (`SSR_MODEL=car`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::{
-    camera::{Exposure, ShadowLodOrigin},
+    camera::Exposure,
     core_pipeline::tonemapping::Tonemapping,
     light::Skybox,
     pbr::{ContactShadows, ScreenSpaceAmbientOcclusion},
@@ -11,28 +11,9 @@ use bevy::{
     render::render_resource::TextureFormat,
 };
 
-use crate::env;
+use half::f16;
 
-fn f16_bits(v: f32) -> u16 {
-    const MAX_HALF: f32 = 65504.0;
-    const MIN_NORMAL_HALF: f32 = 6.1035156e-5;
-    const HALF_SUBNORMAL_STEP: f32 = 5.9604645e-8;
-    let v = v.max(0.0);
-    if v >= MAX_HALF {
-        return 0x7bff;
-    }
-    if v < MIN_NORMAL_HALF {
-        return (v / HALF_SUBNORMAL_STEP).round() as u16;
-    }
-    let bits = v.to_bits();
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mantissa = bits & 0x7f_ffff;
-    let mut half = ((exponent as u32) << 10) | (mantissa >> 13);
-    if mantissa & 0x1fff > 0x1000 || (mantissa & 0x1fff == 0x1000 && half & 1 == 1) {
-        half += 1;
-    }
-    half as u16
-}
+use crate::env;
 
 pub static CAR_PAINTED: AtomicBool = AtomicBool::new(false);
 
@@ -58,25 +39,21 @@ pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Asset
     let light = EnvironmentMapLight {
         diffuse_map: images.add(diffuse),
         specular_map: images.add(specular),
-        intensity: STUDIO_RADIANCE,
+        intensity: STUDIO_LUMINANCE,
         ..default()
     };
     let mut camera = commands.entity(camera);
     camera
         .insert((
             studio_camera(env::value("SSR_CAR_T").unwrap_or(2.0)),
-            Exposure { ev100: 14.9 },
+            Exposure { ev100: EV100 },
             light.clone(),
             ScreenSpaceAmbientOcclusion {
-                // In meters.
                 radius: 0.5,
                 ..default()
             },
             // Sharpens the spotlights' shadows where the tires meet the floor.
             ContactShadows::default(),
-            // Without this, the spotlights' shadows are lost when it renders offscreen, as it does
-            // in a capture.
-            ShadowLodOrigin,
         ))
         .remove::<Skybox>();
     if env::is_on("SSR_CAR_LOOK") {
@@ -92,12 +69,12 @@ pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Asset
 }
 
 fn probe(light: EnvironmentMapLight) -> impl Bundle {
-    // A cube, because a stretched probe would sample its map in stretched directions. It stops short
-    // of the side walls, which keep the light that their color was chosen for.
-    let size = 2.0 * (ROOM_HALF.x - 0.01);
+    // A cube, because a stretched probe would sample its map in stretched directions. It stops
+    // short of the side walls, which keep the light that their color was chosen for.
+    let size = 2.0 * (ROOM_HALF_XZ.x - 0.01);
     // A centimeter larger than the real room, so that no surface lies right on the boundary, which
     // mottles it.
-    let room = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y) + 0.01;
+    let room = Vec3::new(ROOM_HALF_XZ.x, ROOM_HEIGHT / 2.0, ROOM_HALF_XZ.y) + 0.01;
     (
         LightProbe {
             falloff: Vec3::new(0.0, 0.0, 0.25),
@@ -111,7 +88,7 @@ fn probe(light: EnvironmentMapLight) -> impl Bundle {
 /// In cd/m².
 const LAMP_LUMINANCE: f32 = 1.0e9;
 
-/// Averaged over the lens, in cd/m². Below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
+/// Averaged over the lens, in cd/m².
 const BEAM_LUMINANCE: f32 = 1.0e8;
 
 /// `luminance` is in cd/m², so the camera's exposure applies.
@@ -165,7 +142,7 @@ fn spawn_showroom_rig(
             meshes,
             &truss_paint,
             Vec3::new(x, HEIGHT + 0.12, 0.0),
-            2.0 * ROOM_HALF.y + 2.0 * WALL_OVERLAP,
+            2.0 * ROOM_HALF_XZ.y + 2.0 * WALL_OVERLAP,
         );
         for z in [-2.4, -0.8, 0.8, 2.4] {
             let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
@@ -271,9 +248,11 @@ fn spawn_showroom_room(
         reflectance: 0.0,
         ..default()
     });
-    let mut surface = |value: f32, normal: Vec3, roughness: f32, reflectance: f32| {
-        // Under the environment map alone, this albedo gives the luminance `value`.
-        let albedo = (value / studio_mean_radiance(normal)).clamp(0.02, 0.9);
+    let mut surface = |relative_luminance: f32, normal: Vec3, roughness: f32, reflectance: f32| {
+        // Under the environment map alone, this albedo gives the diffuse `relative_luminance`. On
+        // the floor inside the probe, that holds only at the center, because the probe corrects for
+        // parallax.
+        let albedo = relative_luminance / mean_relative_luminance(normal);
         materials.add(StandardMaterial {
             base_color: Color::linear_rgb(albedo, albedo, albedo * 1.02),
             perceptual_roughness: roughness,
@@ -281,10 +260,10 @@ fn spawn_showroom_room(
             ..default()
         })
     };
-    let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
-    let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
-    let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    let floor = surface(FLOOR, Vec3::Y, 0.3, 0.3);
+    let (half, height) = (ROOM_HALF_XZ, ROOM_HEIGHT);
+    let x_wall = surface(WALL_RELATIVE_LUMINANCE, Vec3::X, 0.9, 0.0);
+    let z_wall = surface(WALL_RELATIVE_LUMINANCE, Vec3::Z, 0.9, 0.0);
+    let floor = surface(FLOOR_RELATIVE_LUMINANCE, Vec3::Y, 0.3, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     let white = height - BLACK_BAND_HEIGHT;
     for side in [-1.0, 1.0] {
@@ -329,15 +308,13 @@ fn spawn_showroom_room(
     ));
 }
 
-/// x by z.
-const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
+const ROOM_HALF_XZ: Vec2 = Vec2::new(6.5, 8.5);
 const ROOM_HEIGHT: f32 = 4.0;
 const BLACK_BAND_HEIGHT: f32 = 0.8;
 
-/// Luminances, as fractions of [`STUDIO_RADIANCE`].
-const WALL: f32 = 0.6;
-const CEILING: f32 = 0.005;
-const FLOOR: f32 = 0.03;
+const WALL_RELATIVE_LUMINANCE: f32 = 0.6;
+const CEILING_RELATIVE_LUMINANCE: f32 = 0.005;
+const FLOOR_RELATIVE_LUMINANCE: f32 = 0.03;
 
 pub fn polish_car(
     parts: Query<
@@ -382,16 +359,16 @@ fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
     }
 }
 
-/// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about the exposure's white,
-/// 1.2 × 2^14.9.
-const STUDIO_RADIANCE: f32 = 40_000.0;
+const EV100: f32 = 14.9;
+/// In cd/m²: about the exposure's white, 1.2 × 2^[`EV100`]. Relative luminances are multiples of
+/// this.
+const STUDIO_LUMINANCE: f32 = 40_000.0;
 
 struct Panel {
     center: Vec3,
     normal: Vec3,
     half_size: Vec2,
-    /// Luminance, as a fraction of [`STUDIO_RADIANCE`].
-    value: f32,
+    relative_luminance: f32,
 }
 
 impl Panel {
@@ -416,16 +393,16 @@ fn showroom_panels() -> Vec<Panel> {
                 ),
                 normal: Vec3::NEG_Y,
                 half_size: Vec2::splat(0.95),
-                value: TILE,
+                relative_luminance: TILE,
             });
         }
     }
     for side in [-1.0, 1.0] {
         panels.push(Panel {
-            center: Vec3::new(side * (ROOM_HALF.x - 0.01), 1.6, 0.0),
+            center: Vec3::new(side * (ROOM_HALF_XZ.x - 0.01), 1.6, 0.0),
             normal: Vec3::new(-side, 0.0, 0.0),
             half_size: Vec2::new(0.025, 7.0),
-            value: LINE,
+            relative_luminance: LINE,
         });
     }
     panels
@@ -435,17 +412,16 @@ static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::n
 
 const ROOM_CENTER: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
 
-/// As a fraction of [`STUDIO_RADIANCE`].
-fn studio_radiance(d: Vec3) -> f32 {
-    let box_half = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y);
+fn relative_luminance_toward(d: Vec3) -> f32 {
+    let box_half = Vec3::new(ROOM_HALF_XZ.x, ROOM_HEIGHT / 2.0, ROOM_HALF_XZ.y);
     let t = (box_half / d.abs().max(Vec3::splat(1e-6))).min_element();
     let hit = ROOM_CENTER + d * t;
     let mut value = if hit.y < 0.01 {
-        FLOOR
+        FLOOR_RELATIVE_LUMINANCE
     } else if hit.y > ROOM_HEIGHT - BLACK_BAND_HEIGHT {
-        CEILING
+        CEILING_RELATIVE_LUMINANCE
     } else {
-        WALL
+        WALL_RELATIVE_LUMINANCE
     };
     for panel in SHOWROOM_PANELS.iter() {
         let local = hit - panel.center;
@@ -453,15 +429,15 @@ fn studio_radiance(d: Vec3) -> f32 {
             continue;
         }
         let (u, v) = panel.axes();
-        // Softened over a centimeter, to reduce aliasing.
+        // With hard edges, the few samples across a wall light would miss a quarter of its light.
         let edge = |x: f32, half: f32| ((half - x.abs()) / 0.01 + 0.5).clamp(0.0, 1.0);
         let cover = edge(local.dot(u), panel.half_size.x) * edge(local.dot(v), panel.half_size.y);
-        value += (panel.value - value) * cover;
+        value += (panel.relative_luminance - value) * cover;
     }
     value
 }
 
-fn studio_mean_radiance(normal: Vec3) -> f32 {
+fn mean_relative_luminance(normal: Vec3) -> f32 {
     let (t, b) = normal.any_orthonormal_pair();
     let n = 4096;
     (0..n)
@@ -469,7 +445,7 @@ fn studio_mean_radiance(normal: Vec3) -> f32 {
             let xi = hammersley(i, n);
             let r = xi.y.sqrt();
             let (s, c) = (std::f32::consts::TAU * xi.x).sin_cos();
-            studio_radiance(t * (r * c) + b * (r * s) + normal * (1.0 - xi.y).sqrt())
+            relative_luminance_toward(t * (r * c) + b * (r * s) + normal * (1.0 - xi.y).sqrt())
         })
         .sum::<f32>()
         / n as f32
@@ -491,19 +467,19 @@ fn spawn_showroom_panels(
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::new(panel.normal, panel.half_size))),
             MeshMaterial3d(materials.add(light_source_material(
-                LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
+                LinearRgba::WHITE * (STUDIO_LUMINANCE * panel.relative_luminance),
             ))),
             Transform::from_translation(panel.center),
         ));
     }
 }
 
-/// The studio's diffuse and specular environment maps, prefiltered here rather than by Bevy's
-/// `GeneratedEnvironmentMapLight`, whose few randomly rotated samples per texel leave visible
-/// noise in sharp reflections.
+/// The studio's diffuse and specular environment maps, prefiltered here because Bevy's
+/// `GeneratedEnvironmentMapLight` rotates its samples differently in each texel, which leaves
+/// visible noise in sharp reflections.
 ///
 /// The specular map's mip `m` of `n` holds the radiance filtered by a GGX lobe of perceptual
-/// roughness `m / (n - 1)`, as Bevy samples it (assuming the view along the normal, as usual).
+/// roughness `m / (n - 1)`, as Bevy samples it.
 /// The diffuse map holds the cosine-weighted mean radiance.
 fn studio_environment() -> (Image, Image) {
     struct LobeSample {
@@ -569,7 +545,7 @@ fn studio_environment() -> (Image, Image) {
                 for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                     let u = 2.0 * (x as f32 + dx) / SIZE as f32 - 1.0;
                     let v = 2.0 * (y as f32 + dy) / SIZE as f32 - 1.0;
-                    sum += studio_radiance(direction(face, u, v));
+                    sum += relative_luminance_toward(direction(face, u, v));
                 }
                 levels[0].push(sum / 4.0);
             }
@@ -590,7 +566,8 @@ fn studio_environment() -> (Image, Image) {
     });
     let fetch = |d: Vec3, lod: f32| {
         let (face, u, v) = face_uv(d);
-        // `read` doesn't filter across faces, so the 2x2 and 1x1 mips would show seams between them.
+        // `read` doesn't filter across faces, so the 2x2 and 1x1 mips would show seams between
+        // them.
         let lod = lod.clamp(0.0, (mips - 3) as f32);
         let read = |mip: u32| {
             let size = SIZE >> mip;
@@ -607,7 +584,7 @@ fn studio_environment() -> (Image, Image) {
         };
         let m = lod.floor() as u32;
         let f = lod - m as f32;
-        if f > 0.0 && m + 1 < mips {
+        if f > 0.0 {
             read(m) * (1.0 - f) + read(m + 1) * f
         } else {
             read(m)
@@ -691,7 +668,7 @@ fn studio_environment() -> (Image, Image) {
         let data = values
             .into_iter()
             .flat_map(|v| [v, v, v, 1.0])
-            .flat_map(|c| f16_bits(c).to_le_bytes())
+            .flat_map(|c| f16::from_f32(c).to_le_bytes())
             .collect();
         let mut image = Image::new(
             Extent3d {

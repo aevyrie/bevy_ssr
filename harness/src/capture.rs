@@ -1,4 +1,4 @@
-//! Captures the scene offscreen, and times it, when `SSR_SHOT=<png path>` is set.
+//! Captures the scene offscreen when `SSR_SHOT=<png path>` is set.
 
 use core::time::Duration;
 use std::{
@@ -39,7 +39,6 @@ use crate::{
     showroom, timing,
 };
 
-/// Defaults to the size of the reference images.
 fn size() -> UVec2 {
     let Ok(size) = std::env::var("SSR_SIZE") else {
         return UVec2::new(2560, 1440);
@@ -54,7 +53,8 @@ const NOISE_PERIOD: u32 = 64;
 
 const ASSET_LOAD_FRAMES: u32 = 40;
 
-/// The first timestamps read back can be from warmup frames, drawn in shared slots.
+/// The first timestamps read back can be from warmup frames, when other jobs could use the GPU
+/// too.
 const UNTIMED_FRAMES: u32 = 20;
 
 #[derive(Resource)]
@@ -158,7 +158,6 @@ impl Settings {
     }
 }
 
-/// `SSR_VIEW`: a viewpoint's name, or the eye and its target, as `ex,ey,ez,lx,ly,lz`.
 fn view_from_env() -> Option<(Vec3, Vec3)> {
     match std::env::var("SSR_VIEW").as_deref() {
         Ok("steep") => Some((vec3(-1.0, 5.0, 2.5), Vec3::ZERO)),
@@ -259,8 +258,7 @@ pub fn add(app: &mut App, settings: Settings) {
     let gpu_slot = GpuSlot::default();
     timing::ARMED.store(false, Ordering::Relaxed);
 
-    // Time stands still until the measured frames, which each advance it by the same amount, so a
-    // given frame shows the same scene every run.
+    // Zero until the measured frames, so that a given frame shows the same scene every run.
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
         .insert_resource(settings)
         .insert_resource(ready.clone())
@@ -361,8 +359,8 @@ fn apply_settings(
         if let Some(thickness) = settings.thickness {
             ssr.thickness = thickness;
         } else if *model == Model::Car {
-            // The car is big and sits low, so rays from the floor beside it pass far behind its
-            // body.
+            // At the default 0.25, rays from the floor pass behind the car's body and miss, which
+            // leaves a light band under it and a halo around the tires.
             ssr.thickness = 1.0;
         }
         if settings.off {

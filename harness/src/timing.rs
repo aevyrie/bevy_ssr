@@ -1,10 +1,9 @@
 //! Times the passes of screen space reflections on the GPU, when `SSR_GPU_TIMING` is set.
 //!
 //! Bevy's `RenderDiagnosticsPlugin` can't: it writes timestamps inside passes, which Apple's GPUs
-//! don't support. They only write them where a pass begins or ends, and passes overlap, so a
-//! pass's beginning says little. So a pass's cost is the time from the end of the last pass before
-//! it that ran to its own end. For the first, a 1x1 marker pass samples the scene's color, which
-//! the trace reads, to stamp when the trace could start.
+//! don't support. Passes overlap, so a pass's beginning says little. Its cost is the time
+//! between its end and the end of the last pass that ran before it. For the first, a 1x1 marker
+//! pass samples the scene's color, which the trace reads, to stamp when the trace could start.
 
 use std::{
     collections::VecDeque,
@@ -34,11 +33,10 @@ use crate::env;
 
 pub static ARMED: AtomicBool = AtomicBool::new(true);
 
-/// Timed from its own beginning, because it only reads the prepass, so it can end before the marker.
 const PYRAMID_LABEL: &str = "ssr_depth_pyramid";
 
-/// Reported names, and the labels listed at [`SsrPassTimestamps`], in the order that they run, which
-/// the costs depend on.
+/// Reported names, and the labels listed at [`SsrPassTimestamps`], in the order that they run,
+/// which the costs depend on.
 const PASSES: [(&str, &str); 6] = [
     ("trace", "ssr_trace"),
     ("reflection_pyramid", "ssr_reflection_pyramid"),
@@ -51,10 +49,12 @@ const PASSES: [(&str, &str); 6] = [
 const HISTORY_LABEL: &str = "ssr_history";
 
 const START: u32 = 0;
-/// Needs its own marker, because other passes run between the composite and it, such as temporal
-/// antialiasing. The total leaves it out.
+/// Needs its own marker, because other passes run between `resolve` and it, such as temporal
+/// antialiasing.
 const HISTORY_START: u32 = PASSES.len() as u32 + 1;
 const HISTORY: u32 = HISTORY_START + 1;
+/// Timed from its own beginning, because it only reads the prepass, so it can end before the
+/// marker.
 const PYRAMID_START: u32 = HISTORY + 1;
 const PYRAMID: u32 = PYRAMID_START + 1;
 const TIMESTAMPS: u32 = PYRAMID + 1;
@@ -435,8 +435,7 @@ impl Drop for TimingInner {
     }
 }
 
-/// In the GPU's ticks.
-type Timestamps = [Option<u64>; TIMESTAMPS as usize];
+type TimestampTicks = [Option<u64>; TIMESTAMPS as usize];
 
 impl Slot {
     fn is_written(&self, index: u32) -> bool {
@@ -473,7 +472,7 @@ impl Slot {
         succeeded
     }
 
-    fn read(&self) -> Timestamps {
+    fn read(&self) -> TimestampTicks {
         let mut timestamps = [None; TIMESTAMPS as usize];
         {
             let data = self
@@ -516,7 +515,7 @@ impl CostsMs {
         }
     }
 
-    fn add(&mut self, timestamps: &Timestamps) {
+    fn add(&mut self, timestamps: &TimestampTicks) {
         let (period, window) = (self.timestamp_period_ns, self.window);
         let push = |costs: &mut VecDeque<f64>, start: Option<u64>, end: Option<u64>| {
             let (Some(start), Some(end)) = (start, end) else {
