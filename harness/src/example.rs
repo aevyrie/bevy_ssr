@@ -1,8 +1,5 @@
-//! The scene and controls of the `ssr` example (`examples/ssr.rs`), and the scenes that `SSR_MODEL`
-//! picks instead.
-//!
-//! This is a copy, rather than the example itself, so that the example can change without changing
-//! the images that the report compares with Cycles.
+//! The scene and controls of the `ssr` example, copied so that the example can change without
+//! changing the images that the report compares with Cycles.
 
 use std::ops::Range;
 
@@ -94,11 +91,8 @@ struct WaterSettings {
 struct AppSettings {
     /// Whether screen space reflections are on.
     ssr_on: SsrOn,
-    /// How reflection rays are marched.
     traversal: Traversal,
-    /// The resolution at which reflection rays are traced.
     resolution: ScreenSpaceReflectionsResolution,
-    /// How reflections on rough surfaces are found.
     mode: ScreenSpaceReflectionsMode,
     /// Which model is being displayed.
     displayed_model: DisplayedModel,
@@ -129,7 +123,6 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// The screen space reflections that these settings describe.
     fn ssr(&self) -> ScreenSpaceReflections {
         ScreenSpaceReflections {
             min_perceptual_roughness: self.min_perceptual_roughness.clone(),
@@ -153,14 +146,10 @@ impl Default for SsrOn {
     }
 }
 
-/// How reflection rays are marched.
 #[derive(Default, PartialEq, Copy, Clone)]
 enum Traversal {
-    /// Through a hierarchical depth buffer, which costs about the same as
-    /// linear steps but doesn't step over thin objects and edges.
     #[default]
     DepthPyramid,
-    /// In fixed linear steps.
     Linear,
 }
 
@@ -241,10 +230,8 @@ pub struct ModelQueries<'w, 's> {
     pub water_models: Query<'w, 's, Entity, With<WaterModel>>,
 }
 
-/// Adds the scene, and the example's controls for it.
 pub fn plugin(app: &mut App) {
     let model = Model::from_env();
-    // `SSR_STILL`: the models don't turn.
     let still = env::is_on("SSR_STILL");
 
     // Enable deferred rendering, which is necessary for screen-space
@@ -332,9 +319,8 @@ fn spawn_cube(
     meshes: &mut Assets<Mesh>,
     standard_materials: &mut Assets<StandardMaterial>,
 ) {
-    // `SSR_CUBE_TURN=quarters`: how far its texture is turned. The default matches the Cycles
-    // reference, whose face shows the tip of a wing touching the floor.
-    let turn = env::value("SSR_CUBE_TURN").unwrap_or(-1.0) * std::f32::consts::FRAC_PI_2;
+    // The default matches the Cycles reference.
+    let texture_turn = env::value("SSR_CUBE_TURN").unwrap_or(-1.0) * std::f32::consts::FRAC_PI_2;
     commands
         .spawn((
             Mesh3d(meshes.add(Cuboid::new(1.0, 1.0, 1.0))),
@@ -342,7 +328,7 @@ fn spawn_cube(
                 base_color: Color::from(WHITE),
                 base_color_texture: Some(asset_server.load("branding/icon.png")),
                 uv_transform: Affine2::from_translation(Vec2::splat(0.5))
-                    * Affine2::from_angle(turn)
+                    * Affine2::from_angle(texture_turn)
                     * Affine2::from_translation(Vec2::splat(-0.5)),
                 ..default()
             })),
@@ -493,8 +479,9 @@ fn spawn_camera(
 ) -> Entity {
     // Create the camera. Add an environment map and skybox so the water has
     // something interesting to reflect, other than the cube. Enable deferred
-    // rendering by adding depth and deferred prepasses. Turn on TAA to make
-    // the scene look a little nicer. Finally, add screen space reflections.
+    // rendering by adding depth and deferred prepasses. Turn on TAA, which hides
+    // the noise of stochastic reflections and lets approximate ones show other
+    // reflections. Finally, add screen space reflections.
     commands
         .spawn((
             Camera3d::default(),
@@ -548,7 +535,7 @@ fn spawn_buttons(commands: &mut Commands, app_settings: &AppSettings) {
                     (ScreenSpaceReflectionsResolution::Half, "Half"),
                     (ScreenSpaceReflectionsResolution::Quarter, "Quarter"),
                 ],
-                1,
+                2,
             )
             --
             @feathers_option_buttons(
@@ -729,7 +716,6 @@ fn handle_value_change_ssr_on(
     update_views(commands, app_settings, cameras);
 }
 
-/// Handles changes to the `Traversal` radio group.
 fn handle_value_change_traversal(
     event: On<ValueChange<Entity>>,
     new_value_query: Query<&radio::RadioButtonOptionValue<Traversal>>,
@@ -745,7 +731,6 @@ fn handle_value_change_traversal(
     update_views(commands, app_settings, cameras);
 }
 
-/// Handles changes to the `ScreenSpaceReflectionsResolution` radio group.
 fn handle_value_change_resolution(
     event: On<ValueChange<Entity>>,
     new_value_query: Query<&radio::RadioButtonOptionValue<ScreenSpaceReflectionsResolution>>,
@@ -761,7 +746,6 @@ fn handle_value_change_resolution(
     update_views(commands, app_settings, cameras);
 }
 
-/// Handles changes to the `ScreenSpaceReflectionsMode` radio group.
 fn handle_value_change_mode(
     event: On<ValueChange<Entity>>,
     new_value_query: Query<&radio::RadioButtonOptionValue<ScreenSpaceReflectionsMode>>,
@@ -777,7 +761,6 @@ fn handle_value_change_mode(
     update_views(commands, app_settings, cameras);
 }
 
-/// Updates the camera views after a screen space reflections setting changes.
 fn update_views(
     mut commands: Commands,
     app_settings: ResMut<AppSettings>,

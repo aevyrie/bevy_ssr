@@ -12,27 +12,20 @@ use bevy::{
 
 use crate::env;
 
-/// What the scene shows, from `SSR_MODEL`.
 #[derive(Resource, Clone, Copy, Default, PartialEq)]
 pub enum Model {
-    /// The example's scene, showing its cube.
     #[default]
     Cube,
-    /// The example's scene, showing its flight helmet.
     FlightHelmet,
-    /// The example's scene, showing [`spawn_mixed`]'s metal objects.
     Mixed,
-    /// The example's scene, showing its capsules.
     Capsules,
-    /// [`spawn_columns`]'s scene.
     Columns,
-    /// The car in its showroom, from [`crate::showroom`].
     Car,
 }
 
 impl Model {
-    /// Reads `SSR_MODEL`. Only captures (`SSR_SHOT`) choose between the example's own models; in a
-    /// window, its buttons do.
+    /// Without `SSR_SHOT`, only `Columns` and `Car` have an effect, because
+    /// `capture::apply_settings` shows the others.
     pub fn from_env() -> Self {
         env::choice(
             "SSR_MODEL",
@@ -49,12 +42,9 @@ impl Model {
     }
 }
 
-/// A marker component for the mixed test scene of metal objects.
 #[derive(Component)]
 pub struct MixedSceneModel;
 
-/// Spawns the mixed test scene: polished and rough metal objects close to each other, hidden until
-/// they're chosen.
 pub fn spawn_mixed(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -83,18 +73,20 @@ pub fn spawn_mixed(
     };
     let along_z = Quat::from_rotation_x(FRAC_PI_2);
 
-    // A polished back plate.
     spawn(
         Cuboid::new(3.2, 1.8, 0.06).into(),
         &plate,
         Transform::from_xyz(0.0, 0.9, -0.9),
     );
 
-    // A gear in front of the back plate, with a shaft into it.
     let (center, z, radius, thickness) = (vec2(-0.55, 0.62), -0.5, 0.5, 0.14);
     let teeth = 18;
-    let body = Transform::from_xyz(center.x, center.y, z).with_rotation(along_z);
-    spawn(Cylinder::new(radius * 0.88, thickness).into(), &brass, body);
+    let gear_body = Transform::from_xyz(center.x, center.y, z).with_rotation(along_z);
+    spawn(
+        Cylinder::new(radius * 0.88, thickness).into(),
+        &brass,
+        gear_body,
+    );
     for tooth in 0..teeth {
         let angle = tooth as f32 / teeth as f32 * TAU;
         let direction = vec2(angle.cos(), angle.sin());
@@ -112,7 +104,6 @@ pub fn spawn_mixed(
         Transform::from_xyz(center.x, center.y, -0.45).with_rotation(along_z),
     );
 
-    // A mirror sphere and a rough one, close to the rest.
     spawn(
         Sphere::new(0.22).into(),
         &chrome,
@@ -125,17 +116,19 @@ pub fn spawn_mixed(
     );
 }
 
-/// Spawns one emissive column on a plane, to compare with Cycles.
-///
-/// `SSR_COL_ROUGHNESS` and `SSR_COL_REFLECTANCE` are the plane's, and `SSR_COL_COLOR=r,g,b` the
-/// column's.
 pub fn spawn_columns(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
     let color = env::list("SSR_COL_COLOR").unwrap_or([1.0, 0.05, 0.02]);
-    let emissive = LinearRgba::rgb(color[0], color[1], color[2]);
+    let glow = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: LinearRgba::rgb(color[0], color[1], color[2]),
+        perceptual_roughness: 1.0,
+        reflectance: 0.0,
+        ..default()
+    });
     commands.spawn((
         Mesh3d(meshes.add(Plane3d::default().mesh().size(20.0, 20.0))),
         MeshMaterial3d(materials.add(StandardMaterial {
@@ -147,35 +140,19 @@ pub fn spawn_columns(
     ));
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(0.5, 2.0, 0.5))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::BLACK,
-            emissive,
-            perceptual_roughness: 1.0,
-            reflectance: 0.0,
-            ..default()
-        })),
+        MeshMaterial3d(glow.clone()),
         Transform::from_xyz(0.0, 1.0, 0.0),
     ));
-    // A wheel: a cylinder on its side beside the column, its round face
-    // turned toward the camera at an angle, in the column's material.
+    let wheel = meshes.add(Cylinder::new(0.35, 0.3).mesh().resolution(64));
     commands.spawn((
-        Mesh3d(meshes.add(Cylinder::new(0.35, 0.3).mesh().resolution(64))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::BLACK,
-            emissive,
-            perceptual_roughness: 1.0,
-            reflectance: 0.0,
-            ..default()
-        })),
+        Mesh3d(wheel),
+        MeshMaterial3d(glow.clone()),
         Transform::from_xyz(1.4, 0.35, 0.0).with_rotation(
             Quat::from_rotation_y(35f32.to_radians()) * Quat::from_rotation_x(90f32.to_radians()),
         ),
     ));
 }
 
-/// Sets the camera up for [`spawn_columns`]'s scene, with nothing in it but the scene's own light.
-///
-/// `SSR_COL_ENV=r,g,b` adds a uniform environment of that radiance, and a background of it.
 pub fn set_up_columns_camera(commands: &mut Commands, camera: Entity, images: &mut Assets<Image>) {
     commands.insert_resource(GlobalAmbientLight {
         brightness: 0.0,
@@ -192,7 +169,7 @@ pub fn set_up_columns_camera(commands: &mut Commands, camera: Entity, images: &m
                 ),
                 ..default()
             },
-            // Exposure 1: an emissive value is the pixel's value.
+            // Exposure 1, so that the environment map is as bright as the clear color.
             Exposure {
                 ev100: (1.0f32 / 1.2).log2(),
             },

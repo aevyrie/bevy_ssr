@@ -1,5 +1,4 @@
-//! The test harness behind the report: captures and times the `ssr` example's scene, and a few
-//! others, as environment variables say. The README lists them.
+//! Captures and times the scenes in the report.
 
 mod capture;
 mod env;

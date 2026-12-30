@@ -1,6 +1,4 @@
 //! The car showroom from the lens flare evaluation (`SSR_MODEL=car`).
-//!
-//! Its `LF_*` variables have the names that they have there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,14 +13,16 @@ use bevy::{
 
 use crate::env;
 
-/// A non-negative `f32` as half-float bits, rounded to nearest.
 fn f16_bits(v: f32) -> u16 {
+    const MAX_HALF: f32 = 65504.0;
+    const MIN_NORMAL_HALF: f32 = 6.1035156e-5;
+    const HALF_SUBNORMAL_STEP: f32 = 5.9604645e-8;
     let v = v.max(0.0);
-    if v >= 65504.0 {
+    if v >= MAX_HALF {
         return 0x7bff;
     }
-    if v < 6.1035156e-5 {
-        return (v / 5.9604645e-8).round() as u16;
+    if v < MIN_NORMAL_HALF {
+        return (v / HALF_SUBNORMAL_STEP).round() as u16;
     }
     let bits = v.to_bits();
     let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -34,10 +34,8 @@ fn f16_bits(v: f32) -> u16 {
     half as u16
 }
 
-/// Set once the car's paint has been found, so the harness can wait for it.
-pub static CAR_READY: AtomicBool = AtomicBool::new(false);
+pub static CAR_PAINTED: AtomicBool = AtomicBool::new(false);
 
-/// Spawns the car and the showroom around it.
 pub fn spawn(
     commands: &mut Commands,
     asset_server: &AssetServer,
@@ -55,10 +53,6 @@ pub fn spawn(
     spawn_showroom_panels(commands, meshes, materials);
 }
 
-/// Sets the camera up for the showroom: its environment, exposure and pose.
-///
-/// `SSR_CAR_T=seconds` is the time along the flare evaluation's camera moves. `SSR_CAR_LOOK=1`
-/// gives its look, ACES tonemapping and a 40 degree field of view, rather than the SSR example's.
 pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Assets<Image>) {
     let (diffuse, specular) = studio_environment();
     let light = EnvironmentMapLight {
@@ -73,16 +67,15 @@ pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Asset
             studio_camera(env::value("SSR_CAR_T").unwrap_or(2.0)),
             Exposure { ev100: 14.9 },
             light.clone(),
-            // As the flare evaluation: darkens the room's light where the car meets the floor and
-            // in its creases, over about the gap under it.
             ScreenSpaceAmbientOcclusion {
+                // In meters.
                 radius: 0.5,
                 ..default()
             },
-            // As the flare evaluation: sharper spotlight shadows where the tires meet the floor.
+            // Sharpens the spotlights' shadows where the tires meet the floor.
             ContactShadows::default(),
-            // Shadow detail is chosen around this camera. Without this, the spotlights' shadows
-            // are lost when it renders offscreen, as it does in a capture.
+            // Without this, the spotlights' shadows are lost when it renders offscreen, as it does
+            // in a capture.
             ShadowLodOrigin,
         ))
         .remove::<Skybox>();
@@ -98,16 +91,12 @@ pub fn set_up_camera(commands: &mut Commands, camera: Entity, images: &mut Asset
     commands.spawn(probe(light));
 }
 
-/// A reflection probe that places the camera's environment map on the room's walls, so that
-/// surfaces reflect the part of the room that they face from where they are, rather than from
-/// [`ENVIRONMENT_ORIGIN`].
-///
-/// The probe is a cube, as a stretched one would sample its map in stretched directions, and
-/// stops short of the side walls, which keep the light that their color was chosen for. The
-/// map's room is a centimeter larger than the real one, so that no surface lies right on its
-/// boundary, which mottles it.
 fn probe(light: EnvironmentMapLight) -> impl Bundle {
+    // A cube, because a stretched probe would sample its map in stretched directions. It stops short
+    // of the side walls, which keep the light that their color was chosen for.
     let size = 2.0 * (ROOM_HALF.x - 0.01);
+    // A centimeter larger than the real room, so that no surface lies right on the boundary, which
+    // mottles it.
     let room = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y) + 0.01;
     (
         LightProbe {
@@ -115,25 +104,36 @@ fn probe(light: EnvironmentMapLight) -> impl Bundle {
         },
         light,
         bevy::light::ParallaxCorrection::Custom(room / size),
-        Transform::from_translation(ENVIRONMENT_ORIGIN).with_scale(Vec3::splat(size)),
+        Transform::from_translation(ROOM_CENTER).with_scale(Vec3::splat(size)),
     )
 }
 
+/// In cd/m².
 const LAMP_LUMINANCE: f32 = 1.0e9;
 
-/// The luminance of a spotlight's beam averaged over its lens, in cd/m², which sets the light's
-/// strength: bright enough that the beams' pools and the car's shadows show against the light
-/// ceiling's light. Below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
+/// Averaged over the lens, in cd/m². Below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
 const BEAM_LUMINANCE: f32 = 1.0e8;
+
+/// `luminance` is in cd/m², so the camera's exposure applies.
+fn light_source_material(luminance: LinearRgba) -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: luminance,
+        emissive_exposure_weight: 1.0,
+        // The deferred path ignores the exposure weight.
+        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+        ..default()
+    }
+}
 
 fn spawn_showroom_rig(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    // `LF_LAMP=meters`: the lamps' lens radius, 0.07 by default.
     let lens_radius: f32 = env::value("LF_LAMP").unwrap_or(0.07);
     const HEIGHT: f32 = ROOM_HEIGHT - 0.6;
+    const WALL_OVERLAP: f32 = 0.1;
     let housing = meshes.add(Cylinder::new(lens_radius + 0.025, 0.24));
     let lens = meshes.add(Circle::new(lens_radius));
     let dark_metal = materials.add(StandardMaterial {
@@ -142,16 +142,9 @@ fn spawn_showroom_rig(
         perceptual_roughness: 0.45,
         ..default()
     });
-    let glow = materials.add(StandardMaterial {
-        base_color: Color::BLACK,
-        emissive: LinearRgba::rgb(1.0, 0.93, 0.82) * LAMP_LUMINANCE,
-        // In cd/m², so the camera's exposure applies, as to the lights. (Bevy's default, 0,
-        // reads emissive as a multiple of the exposure's white.)
-        emissive_exposure_weight: 1.0,
-        // Forward: the deferred path ignores the exposure weight.
-        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
-        ..default()
-    });
+    let glow = materials.add(light_source_material(
+        LinearRgba::rgb(1.0, 0.93, 0.82) * LAMP_LUMINANCE,
+    ));
     // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
     // point light of the same intensity.
     let lumens = BEAM_LUMINANCE
@@ -160,9 +153,7 @@ fn spawn_showroom_rig(
         * lens_radius
         * 4.0
         * std::f32::consts::PI;
-    // Powder-coated black, as a showroom's rig is, and matte, so that the light ceiling doesn't
-    // sheen it gray.
-    let truss = materials.add(StandardMaterial {
+    let truss_paint = materials.add(StandardMaterial {
         base_color: Color::srgb(0.01, 0.01, 0.01),
         perceptual_roughness: 0.8,
         reflectance: 0.1,
@@ -172,16 +163,13 @@ fn spawn_showroom_rig(
         spawn_truss(
             commands,
             meshes,
-            &truss,
+            &truss_paint,
             Vec3::new(x, HEIGHT + 0.12, 0.0),
-            // Wall to wall, its ends in the walls.
-            2.0 * ROOM_HALF.y + 0.2,
+            2.0 * ROOM_HALF.y + 2.0 * WALL_OVERLAP,
         );
         for z in [-2.4, -0.8, 0.8, 2.4] {
             let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
-            // Looking along the beam: -Z is the beam's direction.
             let pose = Transform::from_xyz(x, HEIGHT, z).looking_at(at, Vec3::Y);
-            // The clamp and stem the lamp hangs from, on the truss's bottom chords.
             commands.spawn((
                 Mesh3d(meshes.add(Cylinder::new(0.012, 0.12))),
                 MeshMaterial3d(dark_metal.clone()),
@@ -194,7 +182,6 @@ fn spawn_showroom_rig(
             ));
             commands.spawn((
                 SpotLight {
-                    // `SSR_NO_SPOTS`: light from the environment map alone.
                     intensity: if env::is_on("SSR_NO_SPOTS") {
                         0.0
                     } else {
@@ -210,7 +197,6 @@ fn spawn_showroom_rig(
                 },
                 pose,
             ));
-            // The housing's axis is its local Y; turn it onto the beam.
             let axis = Quat::from_rotation_arc(Vec3::Y, pose.forward().into());
             commands.spawn((
                 Mesh3d(housing.clone()),
@@ -218,7 +204,6 @@ fn spawn_showroom_rig(
                 Transform::from_translation(pose.translation - pose.forward() * 0.13)
                     .with_rotation(axis),
             ));
-            // The lens faces along the beam, just inside the housing's mouth.
             commands.spawn((
                 Mesh3d(lens.clone()),
                 MeshMaterial3d(glow.clone()),
@@ -229,8 +214,6 @@ fn spawn_showroom_rig(
     }
 }
 
-/// A box truss, as stage lights hang from: four tube chords `SIDE` apart along Z, `length` long,
-/// laced with diagonals on every face, its bottom face centered on `bottom`.
 fn spawn_truss(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -250,7 +233,6 @@ fn spawn_truss(
         ));
     };
     let h = SIDE / 2.0;
-    // The chords' corners, around the truss.
     let corners = [
         Vec2::new(-h, 0.0),
         Vec2::new(h, 0.0),
@@ -267,7 +249,6 @@ fn spawn_truss(
         let (z0, z1) = (-half + i as f32 * BAY, -half + (i + 1) as f32 * BAY);
         for f in 0..4 {
             let (a, b) = (corners[f], corners[(f + 1) % 4]);
-            // Zigzag: alternate bays lean the other way.
             let (a, b) = if i % 2 == 0 { (a, b) } else { (b, a) };
             tube(at(a, z0), at(b, z1), 0.01);
         }
@@ -279,16 +260,11 @@ fn spawn_truss(
     }
 }
 
-/// The showroom's walls, floor and ceiling: white and lit all over, as a car showroom is. They
-/// take their light from the environment map, which holds the room as its light panels light
-/// it, so each surface's color is chosen to give it the luminance the map has for it (see
-/// [`studio_radiance`]).
 fn spawn_showroom_room(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    // Matte black, as a showroom's is, to hide the rig and the lamps' housings.
     let ceiling = materials.add(StandardMaterial {
         base_color: Color::srgb(0.02, 0.02, 0.02),
         perceptual_roughness: 0.95,
@@ -296,7 +272,8 @@ fn spawn_showroom_room(
         ..default()
     });
     let mut surface = |value: f32, normal: Vec3, roughness: f32, reflectance: f32| {
-        let albedo = (value / studio_irradiance(normal)).clamp(0.02, 0.9);
+        // Under the environment map alone, this albedo gives the luminance `value`.
+        let albedo = (value / studio_mean_radiance(normal)).clamp(0.02, 0.9);
         materials.add(StandardMaterial {
             base_color: Color::linear_rgb(albedo, albedo, albedo * 1.02),
             perceptual_roughness: roughness,
@@ -307,15 +284,17 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // Somewhat rough: its screen-space reflections of the car and the room are softened.
     let floor = surface(FLOOR, Vec3::Y, 0.3, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
-    // White up to the black band, which the ceiling's paint runs down into.
-    let white = height - BAND;
+    let white = height - BLACK_BAND_HEIGHT;
     for side in [-1.0, 1.0] {
         for (h, y, material) in [
             (white, white / 2.0, x_wall.clone()),
-            (BAND, height - BAND / 2.0, ceiling.clone()),
+            (
+                BLACK_BAND_HEIGHT,
+                height - BLACK_BAND_HEIGHT / 2.0,
+                ceiling.clone(),
+            ),
         ] {
             commands.spawn((
                 Mesh3d(slab(Vec3::new(0.2, h, 2.0 * half.y))),
@@ -325,7 +304,11 @@ fn spawn_showroom_room(
         }
         for (h, y, material) in [
             (white, white / 2.0, z_wall.clone()),
-            (BAND, height - BAND / 2.0, ceiling.clone()),
+            (
+                BLACK_BAND_HEIGHT,
+                height - BLACK_BAND_HEIGHT / 2.0,
+                ceiling.clone(),
+            ),
         ] {
             commands.spawn((
                 Mesh3d(slab(Vec3::new(2.0 * half.x, h, 0.2))),
@@ -346,24 +329,16 @@ fn spawn_showroom_room(
     ));
 }
 
-/// The showroom's floor half-size, x by z, and its height, in meters.
+/// x by z.
 const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
 const ROOM_HEIGHT: f32 = 4.0;
-/// The depth of the black band the ceiling's paint runs down the walls into, as a showroom's
-/// does, to hide its rig: the trusses and lamps hang within it.
-const BAND: f32 = 0.8;
+const BLACK_BAND_HEIGHT: f32 = 0.8;
 
-/// The luminance of the showroom's walls, ceiling and floor, as fractions of
-/// [`STUDIO_RADIANCE`]: light gray walls, about a twelfth of the exposure's white, a black
-/// ceiling around the light tiles, and a dark floor, for contrast under the car.
+/// Luminances, as fractions of [`STUDIO_RADIANCE`].
 const WALL: f32 = 0.6;
 const CEILING: f32 = 0.005;
 const FLOOR: f32 = 0.03;
 
-/// Readies the studio's car for a beauty shot: red pigment under a glossy clear coat, which
-/// gives the paint its reflections, and hides the Porsche model's own coat shell.
-///
-/// `SSR_CAR_METALLIC=1` makes it a metallic red instead.
 pub fn polish_car(
     parts: Query<
         (
@@ -377,6 +352,8 @@ pub fn polish_car(
     mut commands: Commands,
 ) {
     for (entity, name, material) in &parts {
+        // The clear coat is a second, textured shell, which speckles; `paint_car` replaces it.
+        // `material_0` is a baked ground shadow, which the spotlights' shadows and SSAO replace.
         if name.0 == "coat" || name.0 == "material_0" {
             commands.entity(entity).insert(Visibility::Hidden);
         }
@@ -384,13 +361,11 @@ pub fn polish_car(
             && let Some(mut paint) = materials.get_mut(&material.0)
         {
             paint_car(&mut paint, env::is_on("SSR_CAR_METALLIC"));
-            CAR_READY.store(true, Ordering::Relaxed);
+            CAR_PAINTED.store(true, Ordering::Relaxed);
         }
     }
 }
 
-/// Solid red under a clear coat, as a 930 Turbo's Guards Red is, so its gloss reflects the
-/// lamps white. Metallic red's flakes reflect them red, under the same clear coat.
 fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
     paint.metallic_roughness_texture = None;
     paint.clearcoat = 1.0;
@@ -403,38 +378,30 @@ fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
         paint.base_color = Color::linear_rgb(0.3, 0.008, 0.006);
         paint.perceptual_roughness = 0.12;
         paint.metallic = 0.0;
-        // The gloss is the clear coat's; the pigment under it adds little of its own.
         paint.reflectance = 0.1;
     }
 }
 
-/// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about a tenth of the
-/// exposure's white (about 4 × 10⁵ cd/m² at EV 14.9).
+/// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about the exposure's white,
+/// 1.2 × 2^14.9.
 const STUDIO_RADIANCE: f32 = 40_000.0;
 
-/// A rectangular light panel on the showroom's ceiling or walls.
 struct Panel {
     center: Vec3,
-    /// Faces this way.
     normal: Vec3,
-    /// Half its size along its two sides, as for [`Plane3d`].
     half_size: Vec2,
     /// Luminance, as a fraction of [`STUDIO_RADIANCE`].
     value: f32,
 }
 
 impl Panel {
-    /// Its two in-plane axes, as [`Plane3d`] lays out its mesh: `half_size.x` along the first.
+    /// Must match how [`Plane3d`] lays out its mesh: `half_size.x` is along the first axis.
     fn axes(&self) -> (Vec3, Vec3) {
         let rotation = Quat::from_rotation_arc(Vec3::Y, self.normal);
         (rotation * Vec3::X, rotation * Vec3::Z)
     }
 }
 
-/// The showroom's light panels: a light ceiling over the car, three tiles by five, about
-/// a third of the exposure's white, whose reflections run over the car's roof, hood and
-/// floor; and a thin, hot LED line along each long wall at the car's height, which draws a
-/// line down its flanks and flares.
 fn showroom_panels() -> Vec<Panel> {
     const TILE: f32 = 2.0;
     const LINE: f32 = 120.0;
@@ -466,20 +433,16 @@ fn showroom_panels() -> Vec<Panel> {
 
 static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::new(showroom_panels);
 
-/// Where the environment map is seen from: the room's middle. [`probe`] places its reflections
-/// on the room's box.
-const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
+const ROOM_CENTER: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
 
-/// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`], as a
-/// fraction of [`STUDIO_RADIANCE`]: the wall, floor or ceiling it meets, and any light panel.
-/// The panels' edges are softened over a centimeter, so filtering doesn't alias.
+/// As a fraction of [`STUDIO_RADIANCE`].
 fn studio_radiance(d: Vec3) -> f32 {
     let box_half = Vec3::new(ROOM_HALF.x, ROOM_HEIGHT / 2.0, ROOM_HALF.y);
     let t = (box_half / d.abs().max(Vec3::splat(1e-6))).min_element();
-    let hit = ENVIRONMENT_ORIGIN + d * t;
+    let hit = ROOM_CENTER + d * t;
     let mut value = if hit.y < 0.01 {
         FLOOR
-    } else if hit.y > ROOM_HEIGHT - BAND {
+    } else if hit.y > ROOM_HEIGHT - BLACK_BAND_HEIGHT {
         CEILING
     } else {
         WALL
@@ -490,6 +453,7 @@ fn studio_radiance(d: Vec3) -> f32 {
             continue;
         }
         let (u, v) = panel.axes();
+        // Softened over a centimeter, to reduce aliasing.
         let edge = |x: f32, half: f32| ((half - x.abs()) / 0.01 + 0.5).clamp(0.0, 1.0);
         let cover = edge(local.dot(u), panel.half_size.x) * edge(local.dot(v), panel.half_size.y);
         value += (panel.value - value) * cover;
@@ -497,9 +461,7 @@ fn studio_radiance(d: Vec3) -> f32 {
     value
 }
 
-/// The cosine-weighted mean of [`studio_radiance`] around `normal`: what the diffuse
-/// environment map holds there.
-fn studio_irradiance(normal: Vec3) -> f32 {
+fn studio_mean_radiance(normal: Vec3) -> f32 {
     let (t, b) = normal.any_orthonormal_pair();
     let n = 4096;
     (0..n)
@@ -513,7 +475,6 @@ fn studio_irradiance(normal: Vec3) -> f32 {
         / n as f32
 }
 
-/// A low-discrepancy point in the unit square: the `i`th of `n`.
 fn hammersley(i: u32, n: u32) -> Vec2 {
     Vec2::new(
         (i as f32 + 0.5) / n as f32,
@@ -521,7 +482,6 @@ fn hammersley(i: u32, n: u32) -> Vec2 {
     )
 }
 
-/// Spawns the showroom's light panels, emissive at the luminance [`studio_radiance`] gives them.
 fn spawn_showroom_panels(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -530,14 +490,9 @@ fn spawn_showroom_panels(
     for panel in showroom_panels() {
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::new(panel.normal, panel.half_size))),
-            MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: Color::BLACK,
-                emissive: LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
-                emissive_exposure_weight: 1.0,
-                // Forward: the deferred path ignores the exposure weight.
-                opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
-                ..default()
-            })),
+            MeshMaterial3d(materials.add(light_source_material(
+                LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
+            ))),
             Transform::from_translation(panel.center),
         ));
     }
@@ -547,15 +502,16 @@ fn spawn_showroom_panels(
 /// `GeneratedEnvironmentMapLight`, whose few randomly rotated samples per texel leave visible
 /// noise in sharp reflections.
 ///
-/// The room's radiance is traced once into a cube map, with a box-filtered mip chain. Each
-/// filtered texel then takes the same low-discrepancy set of samples, each read from the mip
-/// whose texels are about the size of its share of the lobe (filtered importance sampling), so
-/// a few dozen samples give a smooth result.
-///
 /// The specular map's mip `m` of `n` holds the radiance filtered by a GGX lobe of perceptual
 /// roughness `m / (n - 1)`, as Bevy samples it (assuming the view along the normal, as usual).
 /// The diffuse map holds the cosine-weighted mean radiance.
 fn studio_environment() -> (Image, Image) {
+    struct LobeSample {
+        /// Around +Z.
+        direction: Vec3,
+        weight: f32,
+        mip: f32,
+    }
     use bevy::render::render_resource::{
         Extent3d, TextureDimension, TextureViewDescriptor, TextureViewDimension,
     };
@@ -564,7 +520,8 @@ fn studio_environment() -> (Image, Image) {
     let mips = SIZE.ilog2() + 1;
     let started = bevy::platform::time::Instant::now();
 
-    // Directions as WebGPU samples a cube texture's faces, at `(u, v)` in -1..1.
+    // Directions as WebGPU samples a cube texture's faces, at `(u, v)` in -1..1. Bevy negates z
+    // when it samples, which doesn't matter here, because the room is symmetric in z.
     let direction = |face: u32, u: f32, v: f32| {
         match face {
             0 => Vec3::new(1.0, -v, -u),
@@ -576,7 +533,6 @@ fn studio_environment() -> (Image, Image) {
         }
         .normalize()
     };
-    // The inverse: the face and `(u, v)` a direction falls on.
     let face_uv = |d: Vec3| {
         let a = d.abs();
         if a.x >= a.y && a.x >= a.z {
@@ -597,7 +553,6 @@ fn studio_environment() -> (Image, Image) {
             (5, -d.x / a.z, -d.y / a.z)
         }
     };
-    // Runs `f` for each face, in parallel.
     fn per_face<T: Send>(f: impl Fn(u32) -> T + Sync) -> Vec<T> {
         std::thread::scope(|scope| {
             let f = &f;
@@ -606,7 +561,6 @@ fn studio_environment() -> (Image, Image) {
         })
     }
 
-    // The radiance, 2 × 2 samples a texel, then its mips, each face's mips in order.
     let base = per_face(|face| {
         let mut levels = vec![Vec::with_capacity((SIZE * SIZE) as usize)];
         for y in 0..SIZE {
@@ -634,11 +588,9 @@ fn studio_environment() -> (Image, Image) {
         }
         levels
     });
-    // The radiance in direction `d`, from mip `lod`, bilinear within a face and linear between
-    // mips.
     let fetch = |d: Vec3, lod: f32| {
         let (face, u, v) = face_uv(d);
-        // Not the smallest mips: their texels span a face, so they blur across faces.
+        // `read` doesn't filter across faces, so the 2x2 and 1x1 mips would show seams between them.
         let lod = lod.clamp(0.0, (mips - 3) as f32);
         let read = |mip: u32| {
             let size = SIZE >> mip;
@@ -661,11 +613,11 @@ fn studio_environment() -> (Image, Image) {
             read(m)
         }
     };
-    // A sample's mip: where a texel covers about the solid angle `1 / (count × pdf)`.
+    // Filtered importance sampling: the mip whose texels cover 4 times a sample's solid angle,
+    // `1 / (count × pdf)`.
     let texel = 4.0 * PI / (6.0 * (SIZE * SIZE) as f32);
     let lod = |pdf: f32, count: u32| 0.5 * (1.0 / (count as f32 * pdf * texel)).log2() + 1.0;
-    // Filters one face at one size: samples are a direction around +Z, a weight and a mip.
-    let filter = |face: u32, size: u32, samples: &[(Vec3, f32, f32)]| -> Vec<f32> {
+    let filter = |face: u32, size: u32, samples: &[LobeSample]| -> Vec<f32> {
         let mut out = Vec::with_capacity((size * size) as usize);
         for y in 0..size {
             for x in 0..size {
@@ -676,18 +628,18 @@ fn studio_environment() -> (Image, Image) {
                 );
                 let (t, b) = n.any_orthonormal_pair();
                 let (mut sum, mut weight) = (0.0, 0.0);
-                for &(l, w, mip) in samples {
-                    sum += w * fetch(t * l.x + b * l.y + n * l.z, mip);
-                    weight += w;
+                for sample in samples {
+                    let l = sample.direction;
+                    sum += sample.weight * fetch(t * l.x + b * l.y + n * l.z, sample.mip);
+                    weight += sample.weight;
                 }
                 out.push(if weight > 0.0 { sum / weight } else { 0.0 });
             }
         }
         out
     };
-    // GGX lobe of `alpha`, reflected about the normal, weighted by N·L. With the view along
-    // the normal, the reflected direction's pdf is D / 4.
-    let ggx = |alpha: f32, count: u32| -> Vec<(Vec3, f32, f32)> {
+    // With the view along the normal, the reflected direction's pdf is D / 4.
+    let ggx = |alpha: f32, count: u32| -> Vec<LobeSample> {
         let a2 = alpha * alpha;
         (0..count)
             .filter_map(|i| {
@@ -698,17 +650,25 @@ fn studio_environment() -> (Image, Image) {
                 let h = Vec3::new(sin * c, sin * s, cos);
                 let l = 2.0 * h.z * h - Vec3::Z;
                 let d = a2 / (PI * (cos * cos * (a2 - 1.0) + 1.0).powi(2));
-                (l.z > 0.0).then_some((l, l.z, lod(d / 4.0, count)))
+                (l.z > 0.0).then_some(LobeSample {
+                    direction: l,
+                    weight: l.z,
+                    mip: lod(d / 4.0, count),
+                })
             })
             .collect()
     };
-    let cosine: Vec<(Vec3, f32, f32)> = (0..256)
+    let cosine: Vec<LobeSample> = (0..256)
         .map(|i| {
             let xi = hammersley(i, 256);
             let r = xi.y.sqrt();
             let (s, c) = (TAU * xi.x).sin_cos();
             let z = (1.0 - xi.y).sqrt();
-            (Vec3::new(r * c, r * s, z), 1.0, lod(z / PI, 256))
+            LobeSample {
+                direction: Vec3::new(r * c, r * s, z),
+                weight: 1.0,
+                mip: lod(z / PI, 256),
+            }
         })
         .collect();
     let lobes: Vec<_> = (1..mips)
@@ -758,24 +718,16 @@ fn studio_environment() -> (Image, Image) {
     )
 }
 
-/// The studio's camera at `t` seconds: a sequence of shots, each with its own slow move, cut
-/// together.
-///
-/// `LF_CAM=x,y,z` and `LF_LOOK=x,y,z`, together, place it instead, looking from the one at the
-/// other.
-fn studio_camera(t: f32) -> Transform {
+fn studio_camera(seconds: f32) -> Transform {
     if let (Some(from), Some(at)) = (env::list("LF_CAM"), env::list("LF_LOOK")) {
         return Transform::from_translation(Vec3::from_array(from))
             .looking_at(Vec3::from_array(at), Vec3::Y);
     }
-    const SHOT: f32 = 4.5;
-    let shot = (t / SHOT) as u32 % 5;
-    // A steady pace, so each shot is already moving when it cuts in.
-    let s = (t % SHOT) / SHOT;
+    const SHOT_SECONDS: f32 = 4.5;
+    let shot = (seconds / SHOT_SECONDS) as u32 % 5;
+    let s = (seconds % SHOT_SECONDS) / SHOT_SECONDS;
     let look = |from: Vec3, at: Vec3| Transform::from_translation(from).looking_at(at, Vec3::Y);
     match shot {
-        // Low at the front three-quarter, orbiting toward the nose and rising a little, so the
-        // far lamps sweep across the top of the frame.
         0 => {
             let angle = (40.0 + 26.0 * s).to_radians();
             look(
@@ -783,25 +735,18 @@ fn studio_camera(t: f32) -> Transform {
                 Vec3::new(0.2, 1.2, 0.0),
             )
         }
-        // Low along the flank, tracking from the nose to the tail with the lit wall behind,
-        // turning to keep the car in frame: it opens on the front three-quarter and settles on
-        // the rear.
         1 => {
             let z = 2.8 - 5.6 * s;
             look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, 0.8 - 1.6 * s))
         }
-        // Low at the rear three-quarter, drifting sideways, so the lamps sweep across the top of
-        // the frame.
         2 => look(
             Vec3::new(4.4, 0.45, -3.4).lerp(Vec3::new(3.2, 0.45, -4.4), s),
             Vec3::new(0.0, 1.3, 0.0),
         ),
-        // Crane up over the roof from the left side.
         3 => look(
             Vec3::new(-4.2, 0.6 + 2.6 * s, 0.8),
             Vec3::new(0.0, 0.7, 0.1),
         ),
-        // Head on and low, pulling back, the rig above the car.
         _ => look(
             Vec3::new(0.4, 0.4, 4.2).lerp(Vec3::new(0.6, 0.45, 5.4), s),
             Vec3::new(0.0, 1.4, 0.0),

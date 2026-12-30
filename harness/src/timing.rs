@@ -2,24 +2,15 @@
 //!
 //! Bevy's `RenderDiagnosticsPlugin` can't: it writes timestamps inside passes, which Apple's GPUs
 //! don't support. They only write them where a pass begins or ends, and passes overlap, so a
-//! pass's beginning says little. So this uses the ends of passes alone. A marker, a 1x1 pass that
-//! samples what the first pass reads, and so waits for it, stamps the start. Each pass's cost is
-//! then the time from the end of the last pass before it that ran to its own.
-//!
-//! The pass that builds the depth pyramid is timed from its own beginning, because it can end
-//! before the marker. It's in the total.
-//!
-//! The pass that keeps the last frame for reflections runs later in the frame, after temporal
-//! antialiasing, so it has a marker of its own, and isn't in the total.
-//!
-//! The timestamps of a frame go in one of a few slots, which is resolved some frames after it was
-//! written, and mapped the frame after that.
+//! pass's beginning says little. So a pass's cost is the time from the end of the last pass before
+//! it that ran to its own end. For the first, a 1x1 marker pass samples the scene's color, which
+//! the trace reads, to stamp when the trace could start.
 
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
@@ -41,49 +32,40 @@ use bevy_ssr::{
 
 use crate::env;
 
-/// Whether timings are kept. A capture sets this for its measured frames alone.
 pub static ARMED: AtomicBool = AtomicBool::new(true);
 
-/// The label of the pass that builds the depth pyramid.
-///
-/// It only reads the prepass, so it can run before or alongside the passes before it, and ends
-/// before the first marker. So it's timed from its own beginning.
+/// Timed from its own beginning, because it only reads the prepass, so it can end before the marker.
 const PYRAMID_LABEL: &str = "ssr_depth_pyramid";
 
-/// The passes after it in the order that they run, by the names that they're reported under and their labels.
-const PASSES: [(&str, &str); 7] = [
-    ("rough", "ssr_trace_rough"),
+/// Reported names, and the labels listed at [`SsrPassTimestamps`], in the order that they run, which
+/// the costs depend on.
+const PASSES: [(&str, &str); 6] = [
     ("trace", "ssr_trace"),
-    // Blurs the reflections into a pyramid too.
-    ("tiles", "ssr_reflection_pyramid"),
+    ("reflection_pyramid", "ssr_reflection_pyramid"),
     ("blur_far", "ssr_blur_far"),
     ("blur_wide", "ssr_blur_wide"),
     ("blur", "ssr_blur"),
     ("resolve", "ssr"),
 ];
 
-/// The label of the pass that keeps the last frame.
 const HISTORY_LABEL: &str = "ssr_history";
 
-/// Which timestamp is which: the first marker's, then one for each of [`PASSES`], and then those of
-/// the last frame's pass and its marker, and of the depth pyramid.
 const START: u32 = 0;
+/// Needs its own marker, because other passes run between the composite and it, such as temporal
+/// antialiasing. The total leaves it out.
 const HISTORY_START: u32 = PASSES.len() as u32 + 1;
 const HISTORY: u32 = HISTORY_START + 1;
 const PYRAMID_START: u32 = HISTORY + 1;
 const PYRAMID: u32 = PYRAMID_START + 1;
 const TIMESTAMPS: u32 = PYRAMID + 1;
 
-/// How many frames' timestamps are kept at once.
 const SLOTS: usize = 8;
 
-/// How many frames after they're written timestamps are resolved.
-const RESOLVE_AGE: u64 = 3;
+const RESOLVE_AFTER_FRAMES: u64 = 3;
 
-/// The current slot, when there's none.
 const NO_SLOT: usize = usize::MAX;
 
-/// How far apart timestamps are resolved, so that those that weren't written can be left out.
+/// Each timestamp is resolved alone, so that unwritten ones can be skipped.
 const RESOLVE_STRIDE: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 
 const TIMESTAMP_SIZE: u64 = wgpu::QUERY_SIZE as u64;
@@ -103,7 +85,6 @@ fn fragment() -> @location(0) vec4<f32> {
 }
 ";
 
-/// Times the passes, if `SSR_GPU_TIMING` is set.
 pub fn plugin(app: &mut App) {
     if !env::timing() {
         return;
@@ -129,7 +110,6 @@ pub fn plugin(app: &mut App) {
         );
 }
 
-/// Everything that the timing needs, shared with [`PassTimestamps`].
 #[derive(Resource, Clone, Deref)]
 struct Timing(Arc<TimingInner>);
 
@@ -138,49 +118,42 @@ struct TimingInner {
     marker: wgpu::RenderPipeline,
     marker_target: wgpu::TextureView,
     slots: Vec<Slot>,
-    /// The slot that this frame's timestamps go in, or [`NO_SLOT`].
     current: AtomicUsize,
     frames: Mutex<Frames>,
 }
 
 struct Slot {
     query_set: wgpu::QuerySet,
-    /// Which of the timestamps were written, a bit each.
-    written: AtomicU32,
+    written_bits: AtomicU32,
     resolve_buffer: wgpu::Buffer,
     read_buffer: wgpu::Buffer,
 }
 
-/// Where each slot is on its way back to the CPU, and what has arrived.
 struct Frames {
     count: u64,
     states: [SlotState; SLOTS],
-    samples: Samples,
+    costs: CostsMs,
 }
 
 #[derive(Default)]
 enum SlotState {
     #[default]
     Free,
-    /// This frame's timestamps go in it.
     Encoding,
-    /// Its timestamps were written in this frame.
-    Written(u64),
-    /// Its timestamps were resolved in this frame.
-    Resolved(u64),
-    /// Its timestamps are being mapped, which sets this to one of the `MAP_` values.
-    Mapping(Arc<AtomicU8>),
+    Written {
+        frame: u64,
+    },
+    Resolved {
+        frame: u64,
+    },
+    Mapping {
+        succeeded: Arc<OnceLock<bool>>,
+    },
 }
 
-const MAP_PENDING: u8 = 0;
-const MAP_DONE: u8 = 1;
-const MAP_FAILED: u8 = 2;
-
-/// Sets the passes' timestamps to be written to the current slot.
 struct PassTimestamps(Timing);
 
 impl PassTimestamps {
-    /// The query set and the timestamp in it for the pass with this label.
     fn timestamp(&self, label: Option<&str>) -> Option<(&wgpu::QuerySet, u32)> {
         let label = label?;
         let index = if label == HISTORY_LABEL {
@@ -197,7 +170,7 @@ impl PassTimestamps {
 
     fn mark_written(&self, index: u32) {
         if let Some(slot) = self.0.slots.get(self.0.current.load(Ordering::Relaxed)) {
-            slot.written.fetch_or(1 << index, Ordering::Relaxed);
+            slot.written_bits.fetch_or(1 << index, Ordering::Relaxed);
         }
     }
 }
@@ -233,7 +206,6 @@ fn init_timing(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
         warn!("SSRTIMING: the GPU has no timestamp queries, so nothing is timed");
         return;
     }
-    // `SSR_TIMING_WINDOW`: how many of the last frames the figures are over.
     let window = env::value("SSR_TIMING_WINDOW").unwrap_or(600);
     info!(
         "SSRTIMING: enabled, passes {:?}, window {window}",
@@ -248,7 +220,6 @@ fn init_timing(mut commands: Commands, device: Res<RenderDevice>, queue: Res<Ren
     commands.insert_resource(timing);
 }
 
-/// Reads the timestamps that have arrived, and stamps the start of this frame's reflections.
 fn begin_frame(
     view: ViewQuery<&ViewTarget, With<ViewScreenSpaceReflectionsUniformOffset>>,
     timing: Res<Timing>,
@@ -262,7 +233,6 @@ fn begin_frame(
     );
 }
 
-/// Stamps the start of the pass that keeps the last frame.
 fn begin_history(
     view: ViewQuery<&ViewTarget, With<ViewScreenSpaceReflectionsHistoryTexture>>,
     timing: Res<Timing>,
@@ -337,7 +307,7 @@ impl TimingInner {
                     ty: wgpu::QueryType::Timestamp,
                     count: TIMESTAMPS,
                 }),
-                written: AtomicU32::new(0),
+                written_bits: AtomicU32::new(0),
                 resolve_buffer: buffer(
                     "ssr_timing_resolve",
                     u64::from(TIMESTAMPS) * RESOLVE_STRIDE,
@@ -359,14 +329,12 @@ impl TimingInner {
             frames: Mutex::new(Frames {
                 count: 0,
                 states: default(),
-                samples: Samples::new(timestamp_period_ns, window),
+                costs: CostsMs::new(timestamp_period_ns, window),
             }),
         }
     }
 
-    /// Moves every slot on its way, and picks one for this frame's timestamps.
     fn begin_frame(&self, encoder: &mut wgpu::CommandEncoder) {
-        // Runs the callbacks of the buffers that have been mapped.
         let _ = self.device.poll(wgpu::PollType::Poll);
 
         let mut frames = self.frames.lock().unwrap();
@@ -375,25 +343,28 @@ impl TimingInner {
         let frame = frames.count;
         for (slot, state) in self.slots.iter().zip(&mut frames.states) {
             match state {
-                // The frame that it was for never ended.
                 SlotState::Encoding => *state = SlotState::Free,
-                SlotState::Written(written) if frame >= *written + RESOLVE_AGE => {
+                SlotState::Written { frame: written }
+                    if frame >= *written + RESOLVE_AFTER_FRAMES =>
+                {
                     slot.resolve(encoder);
-                    *state = SlotState::Resolved(frame);
+                    *state = SlotState::Resolved { frame };
                 }
-                SlotState::Resolved(resolved) if frame > *resolved => {
-                    *state = SlotState::Mapping(slot.map());
+                SlotState::Resolved { frame: resolved } if frame > *resolved => {
+                    *state = SlotState::Mapping {
+                        succeeded: slot.map(),
+                    };
                 }
-                SlotState::Mapping(mapped) => match mapped.load(Ordering::Acquire) {
-                    MAP_DONE => {
+                SlotState::Mapping { succeeded } => match succeeded.get() {
+                    Some(true) => {
                         let timestamps = slot.read();
                         if ARMED.load(Ordering::Relaxed) {
-                            frames.samples.add(&timestamps);
+                            frames.costs.add(&timestamps);
                         }
                         *state = SlotState::Free;
                     }
-                    MAP_FAILED => *state = SlotState::Free,
-                    _ => {}
+                    Some(false) => *state = SlotState::Free,
+                    None => {}
                 },
                 _ => {}
             }
@@ -405,7 +376,7 @@ impl TimingInner {
             .position(|state| matches!(state, SlotState::Free));
         if let Some(index) = free {
             frames.states[index] = SlotState::Encoding;
-            self.slots[index].written.store(0, Ordering::Relaxed);
+            self.slots[index].written_bits.store(0, Ordering::Relaxed);
         }
         self.current
             .store(free.unwrap_or(NO_SLOT), Ordering::Relaxed);
@@ -416,11 +387,10 @@ impl TimingInner {
         let mut frames = self.frames.lock().unwrap();
         let frame = frames.count;
         if let Some(state) = frames.states.get_mut(index) {
-            *state = SlotState::Written(frame);
+            *state = SlotState::Written { frame };
         }
     }
 
-    /// Writes a timestamp once `input` is ready.
     fn mark(&self, encoder: &mut wgpu::CommandEncoder, input: &wgpu::TextureView, index: u32) {
         let Some(slot) = self.slots.get(self.current.load(Ordering::Relaxed)) else {
             return;
@@ -453,24 +423,24 @@ impl TimingInner {
         pass.set_pipeline(&self.marker);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
-        slot.written.fetch_or(1 << index, Ordering::Relaxed);
+        slot.written_bits.fetch_or(1 << index, Ordering::Relaxed);
     }
 }
 
 impl Drop for TimingInner {
     fn drop(&mut self) {
         if let Ok(frames) = self.frames.get_mut() {
-            frames.samples.print("final");
+            frames.costs.print("final");
         }
     }
 }
 
-/// The time of each timestamp in a frame, in the GPU's ticks, or `None` if it wasn't written.
+/// In the GPU's ticks.
 type Timestamps = [Option<u64>; TIMESTAMPS as usize];
 
 impl Slot {
     fn is_written(&self, index: u32) -> bool {
-        self.written.load(Ordering::Relaxed) & (1 << index) != 0
+        self.written_bits.load(Ordering::Relaxed) & (1 << index) != 0
     }
 
     fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -492,23 +462,17 @@ impl Slot {
         }
     }
 
-    fn map(&self) -> Arc<AtomicU8> {
-        let mapped = Arc::new(AtomicU8::new(MAP_PENDING));
-        let result = mapped.clone();
+    fn map(&self) -> Arc<OnceLock<bool>> {
+        let succeeded = Arc::new(OnceLock::new());
+        let result = succeeded.clone();
         self.read_buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |mapping| {
-                let value = if mapping.is_ok() {
-                    MAP_DONE
-                } else {
-                    MAP_FAILED
-                };
-                result.store(value, Ordering::Release);
+                let _ = result.set(mapping.is_ok());
             });
-        mapped
+        succeeded
     }
 
-    /// Reads the mapped buffer, and unmaps it.
     fn read(&self) -> Timestamps {
         let mut timestamps = [None; TIMESTAMPS as usize];
         {
@@ -529,8 +493,7 @@ impl Slot {
     }
 }
 
-/// The last frames' costs in milliseconds.
-struct Samples {
+struct CostsMs {
     timestamp_period_ns: f64,
     window: usize,
     frames: u64,
@@ -540,7 +503,7 @@ struct Samples {
     history: VecDeque<f64>,
 }
 
-impl Samples {
+impl CostsMs {
     fn new(timestamp_period_ns: f64, window: usize) -> Self {
         Self {
             timestamp_period_ns,
@@ -560,7 +523,7 @@ impl Samples {
                 return;
             };
             let cost = end.wrapping_sub(start) as i64 as f64 * period / 1e6;
-            // Leave out what can't be: ends out of order, and costs over a second.
+            // Passes can overlap, so their ends can be out of order.
             if cost > 0.0 && cost < 1000.0 {
                 costs.push_back(cost);
                 if costs.len() > window {
@@ -573,7 +536,7 @@ impl Samples {
         let [pyramid_start, pyramid_end] =
             [PYRAMID_START, PYRAMID].map(|index| timestamps[index as usize]);
         push(&mut self.pyramid, pyramid_start, pyramid_end);
-        // Where the pyramid ends after the marker, the first pass starts then.
+        // The trace reads the pyramid, so it can't start before the pyramid ends.
         let mut last = start.max(pyramid_end);
         let first = last;
         for (costs, &end) in self
