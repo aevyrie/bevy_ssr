@@ -378,16 +378,6 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
             let traced_fraction = distance_sample.y;
             reflection *= on_surface;
             distance_sample *= on_surface;
-            // The floor beside a nearer object reflects much the same as the floor hidden behind it.
-            // Dropping it leaves a vertical edge above the object's sides.
-            @if(SSR_BLUR_FAR) {
-                if (plane.is_flat && t * footprint.cos_axis_to_incidence < 0.0) {
-                    let beside = ssr_sample_beside(footprint, plane, k, trace_position);
-                    let beside_part = traced_fraction - distance_sample.y;
-                    reflection += beside_part * beside.reflection;
-                    distance_sample += beside_part * beside.distance;
-                }
-            }
             // Dropping samples can lose a bright reflection, and leave a dark line that flickers in
             // motion. The next level's texels extend past the object.
             let fill = textureSampleLevel(ssr_distance_pyramid, color_sampler, uv, f32(next_level));
@@ -435,44 +425,6 @@ fn ssr_blur_level(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, coarser_
     // in blocks. Reducing the support as soon as any fail made floors less accurate.
     let support = saturate(2.0 * traced / covered);
     return SsrBlurLevel(hit / traced, hit_blur / traced, miss / traced, support);
-}
-
-@if(SSR_BLUR_FAR)
-struct SsrBesideSample {
-    reflection: vec4<f32>,
-    distance: vec4<f32>,
-}
-
-/// Both are 0 if there's nothing on the same plane within 4 texels.
-@if(SSR_BLUR_FAR)
-fn ssr_sample_beside(footprint: SsrFootprint, plane: SsrBlurPlane, k: u32, trace_position: vec2<f32>) -> SsrBesideSample {
-    let texel_size = exp2(f32(k));
-    let least = vec2(0.5 * texel_size);
-    let most = footprint.trace_size - least;
-    var beside: SsrBesideSample;
-    var total = 0.0;
-    var best = 0.0;
-    for (var i = 0; i < 6; i += 1) {
-        let across = f32(1 << u32(i / 2)) * select(1.0, -1.0, (i & 1) == 1);
-        let position = trace_position + across * texel_size * footprint.across_axis;
-        if (any(position < least) || any(position > most)) {
-            continue;
-        }
-        let uv = position / footprint.trace_size;
-        let distance_sample = textureSampleLevel(ssr_distance_pyramid, color_sampler, uv, f32(k));
-        let off_plane = ssr_depth_off_plane(plane, distance_sample, position - footprint.trace_uv * footprint.trace_size);
-        let on_plane = distance_sample.y * saturate(1.0 - off_plane / ssr_depth_tolerance(plane, k));
-        // Squared because the texels next to the object are still partly covered by it.
-        let weight = on_plane * on_plane / (across * across);
-        if (weight > 0.0) {
-            beside.reflection += weight * textureSampleLevel(ssr_reflection_pyramid, color_sampler, uv, f32(k));
-            beside.distance += weight * distance_sample;
-            total += weight;
-            best = max(best, on_plane);
-        }
-    }
-    let scale = best / max(total, 1e-6);
-    return SsrBesideSample(scale * beside.reflection, scale * beside.distance);
 }
 
 fn ssr_blur_plane(frag_coord: vec4<f32>, gbuffer: vec4<u32>) -> SsrBlurPlane {

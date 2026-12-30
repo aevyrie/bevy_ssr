@@ -133,9 +133,7 @@ pub fn screen_space_reflections(
             };
             SsrPasses::Stochastic { trace }
         }
-        SsrBindings::Trace | SsrBindings::TraceApproximate { .. } | SsrBindings::Blur => {
-            SsrPasses::Composite
-        }
+        SsrBindings::Trace { .. } | SsrBindings::Blur => SsrPasses::Composite,
     };
 
     if let Some(pass) = &depth_pyramid_pass {
@@ -186,13 +184,7 @@ pub fn screen_space_reflections(
                 &blur.textures.reflection.mip_views[0],
                 &blur.textures.distance.mip_views[0],
             ];
-            view.trace_rough(&mut ctx, blur);
-            view.trace(
-                &mut ctx,
-                trace,
-                &view.trace_approximate_entries(blur),
-                &targets,
-            );
+            view.trace(&mut ctx, trace, &view.trace_entries(), &targets);
             blur.build_pyramids(&mut ctx, timestamps);
             view.blur(&mut ctx, trace, blur);
         }
@@ -275,7 +267,6 @@ struct BlurPasses<'a> {
     first_pyramid_pipeline: &'a ComputePipeline,
     pyramid_pipeline: &'a ComputePipeline,
     tile_pipelines: [&'a ComputePipeline; 2],
-    rough_trace_pipeline: &'a RenderPipeline,
     far_pipeline: &'a RenderPipeline,
     wide_pipeline: &'a RenderPipeline,
     pipeline: &'a RenderPipeline,
@@ -289,7 +280,7 @@ impl<'a> BlurPasses<'a> {
         pyramid_pipelines: &SsrReflectionPyramidPipelines,
         tile_pipelines: &SsrTilePipelines,
     ) -> Option<Self> {
-        let [rough_trace, far, wide, blur] = **pipeline_ids;
+        let [far, wide, blur] = **pipeline_ids;
         let [dilate_x, dilate_y] = tile_pipelines.ids;
         Some(Self {
             textures,
@@ -299,7 +290,6 @@ impl<'a> BlurPasses<'a> {
                 pipeline_cache.get_compute_pipeline(dilate_x)?,
                 pipeline_cache.get_compute_pipeline(dilate_y)?,
             ],
-            rough_trace_pipeline: pipeline_cache.get_render_pipeline(rough_trace)?,
             far_pipeline: pipeline_cache.get_render_pipeline(far)?,
             wide_pipeline: pipeline_cache.get_render_pipeline(wide)?,
             pipeline: pipeline_cache.get_render_pipeline(blur)?,
@@ -358,17 +348,6 @@ struct SsrView<'a> {
 }
 
 impl SsrView<'_> {
-    fn trace_rough(&self, ctx: &mut RenderContext, blur: &BlurPasses) {
-        self.draw(
-            ctx,
-            "ssr_trace_rough",
-            ScreenSpaceReflectionsPass::TraceRough,
-            blur.rough_trace_pipeline,
-            &self.trace_entries(),
-            &[&blur.textures.rough_trace],
-        );
-    }
-
     fn trace(
         &self,
         ctx: &mut RenderContext,
@@ -440,7 +419,7 @@ impl SsrView<'_> {
     }
 
     fn trace_entries(&self) -> DynamicBindGroupEntries<'_> {
-        DynamicBindGroupEntries::new_with_indices((
+        self.with_history(DynamicBindGroupEntries::new_with_indices((
             (0, self.color),
             (1, &self.ssr_pipeline.color_sampler),
             (2, &self.ssr_pipeline.depth_linear_sampler),
@@ -448,17 +427,7 @@ impl SsrView<'_> {
             (4, self.stbn),
             (5, self.depth_pyramid),
             (9, self.settings.clone()),
-        ))
-    }
-
-    fn trace_approximate_entries<'a>(
-        &'a self,
-        blur: &BlurPasses<'a>,
-    ) -> DynamicBindGroupEntries<'a> {
-        let entries = self
-            .trace_entries()
-            .extend_with_indices(((6, &blur.textures.rough_trace),));
-        self.with_history(entries)
+        )))
     }
 
     fn blur_entries<'a>(

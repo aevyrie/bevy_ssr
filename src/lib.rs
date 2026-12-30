@@ -214,9 +214,6 @@ pub enum ScreenSpaceReflectionsMode {
 }
 
 /// The resolution at which [`ScreenSpaceReflections`] traces rays.
-///
-/// In [`ScreenSpaceReflectionsMode::Approximate`], rough surfaces trace a quarter as many
-/// rays, except at [`Self::Quarter`].
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Reflect)]
 #[reflect(Default, Clone, PartialEq, Hash, Debug)]
 pub enum ScreenSpaceReflectionsResolution {
