@@ -213,7 +213,6 @@ fn ssr_raymarch(
     }
     var result = depth_ray_march_march(&raymarch);
     if (result.hit && ssr_is_self_intersection(result.hit_uv, R_world, P_world, N_world)) {
-        // Counting this as a miss would show the environment map along the edges of objects.
         let delta_cs = raymarch.ray_end_cs - raymarch.ray_start_cs;
         let delta_px = abs(delta_cs.xy) * 0.5 * view.main_pass_viewport.zw;
         let one_texel_t = 1.0 / max(max(delta_px.x, delta_px.y), 1.0);
@@ -232,8 +231,6 @@ fn ssr_is_self_intersection(hit_uv: vec2<f32>, R: vec3<f32>, P: vec3<f32>, N: ve
     let ray_height = distance(ssr_world_position(hit_uv), P) * dot(R, N);
     // The depth is only exact at the texel's center.
     let surface_height = dot(ssr_world_position(center_uv) - P, N);
-    // Self-intersections are at a height of about 0 or less, and real hits at the ray's
-    // height or above.
     return surface_height < 0.25 * ray_height;
 }
 

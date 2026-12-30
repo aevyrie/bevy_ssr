@@ -88,7 +88,6 @@ pub struct ScreenSpaceReflectionsPlugin;
 /// shaders or storage textures.
 #[derive(Clone, Component, Reflect)]
 #[reflect(Component, Default, Clone)]
-// The previous depth shows which parts of the color history were hidden.
 #[require(DepthPrepassDoubleBuffer, DeferredPrepass, TonemappingPass)]
 #[doc(alias = "Ssr")]
 pub struct ScreenSpaceReflections {

@@ -84,7 +84,6 @@ fn ssr_view_z(ndc_depth: f32) -> f32 {
     return depth_ndc_to_view_z(max(ndc_depth, SSR_MIN_DEPTH));
 }
 
-/// Pixels outside the viewport can belong to another view.
 fn ssr_clamp_to_viewport(pixel: vec2<i32>) -> vec2<i32> {
     let first = vec2<i32>(view.main_pass_viewport.xy);
     let last = first + vec2<i32>(view.main_pass_viewport.zw) - 1;
@@ -166,9 +165,10 @@ fn ssr_pyramid_levels() -> u32 {
     return min(firstLeadingBit(max(size.x, size.y)) + 1u, SSR_MAX_PYRAMID_LEVELS);
 }
 
-/// Forward-rendered pixels only have the clear color, which is (0, 0, 0, 1).
+const SSR_GBUFFER_CLEAR_VALUE: vec4<u32> = vec4(0u, 0u, 0u, 1u);
+
 fn ssr_has_gbuffer(gbuffer: vec4<u32>) -> bool {
-    return any(gbuffer.rgb != vec3(0u));
+    return any(gbuffer != SSR_GBUFFER_CLEAR_VALUE);
 }
 
 fn ssr_fade(perceptual_roughness: f32, uv: vec2<f32>) -> f32 {

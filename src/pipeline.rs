@@ -730,7 +730,6 @@ impl SpecializedRenderPipeline for ScreenSpaceReflectionsPipeline {
         #[cfg(not(target_family = "wasm"))]
         shader_defs.push("USE_DEPTH_SAMPLERS".into());
 
-        // Must match Bevy's deferred lighting pass, whose light this pass replaces.
         shader_defs.push("STANDARD_MATERIAL_CLEARCOAT".into());
 
         let (label, shader) = match key.pass {
