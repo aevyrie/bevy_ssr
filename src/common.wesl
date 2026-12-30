@@ -4,6 +4,7 @@ import bevy_pbr::render::{
         globals,
         depth_prepass_texture,
     },
+    utils,
     view_transformations::{
         depth_ndc_to_view_z,
         position_ndc_to_world,
@@ -227,26 +228,20 @@ fn ssr_ray_roughness(perceptual_roughness: f32) -> f32 {
     return max(ramped * ramped, 1e-3);
 }
 
-fn ssr_has_blue_noise() -> bool {
-    return all(textureDimensions(stbn_texture) > vec2(1u));
-}
-
-fn ssr_blue_noise(pixel: vec2<f32>) -> vec4<f32> {
-    return textureLoad(
-        stbn_texture,
-        vec2<u32>(pixel) % textureDimensions(stbn_texture),
-        i32(globals.frame_count % textureNumLayers(stbn_texture)),
-        0
-    );
-}
-
-fn ssr_noise_seed(pixel: vec2<f32>) -> u32 {
+fn ssr_noise(pixel: vec2<f32>) -> vec3<f32> {
+    let size = textureDimensions(stbn_texture);
+    // Without the `bluenoise_texture` feature, this is a 1x1 placeholder.
+    if (all(size > vec2(1u))) {
+        let layer = globals.frame_count % textureNumLayers(stbn_texture);
+        return textureLoad(stbn_texture, vec2<u32>(pixel) % size, layer, 0).xyz;
+    }
     // We use a XOR-sum of products with large primes to decorrelate the
     // seed from the screen-space coordinates and frame count, avoiding
     // visible "crawling" artifacts.
-    return (u32(pixel.x) * 2131358057u) ^
+    var state = (u32(pixel.x) * 2131358057u) ^
         (u32(pixel.y) * 3416869721u) ^
         (globals.frame_count * 1199786941u);
+    return vec3(utils::rand_vec2f(&state), utils::rand_f(&state));
 }
 
 /// Exposed, because the radiance alone can overflow a half float.

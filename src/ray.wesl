@@ -9,7 +9,6 @@ import bevy_pbr::{
             view,
             depth_prepass_texture,
         },
-        utils,
         view_transformations::position_world_to_ndc,
     },
     prepass::{bindings::PreviousViewUniforms, utils as prepass_utils},
@@ -17,11 +16,9 @@ import bevy_pbr::{
 import bevy_render::maths::orthonormalize;
 import package::common::{
     color_sampler,
-    ssr_blue_noise,
     ssr_clamp_to_viewport,
-    ssr_has_blue_noise,
     ssr_is_mirror,
-    ssr_noise_seed,
+    ssr_noise,
     ssr_ray_roughness,
     ssr_settings,
     ssr_uv_to_depth_texel,
@@ -165,30 +162,16 @@ fn ssr_sample_ray(pbr_input: pbr_types::PbrInput, pixel: vec2<f32>) -> SsrRay {
 
     let roughness = ssr_ray_roughness(pbr_input.material.perceptual_roughness);
 
-    // Get some random numbers. If the spatio-temporal blue noise (STBN) texture
-    // is available (i.e. not the 1x1 placeholder), we use it. Otherwise, we
-    // fall back to procedural noise.
-    var urand: vec2<f32>;
-    var raymarch_jitter: f32;
-    if (ssr_has_blue_noise()) {
-        let stbn_noise = ssr_blue_noise(pixel);
-        urand = stbn_noise.xy;
-        // Use the third channel for jitter to avoid correlation with BRDF sampling.
-        raymarch_jitter = stbn_noise.z;
-    } else {
-        var state = ssr_noise_seed(pixel);
-        urand = utils::rand_vec2f(&state);
-        raymarch_jitter = utils::rand_f(&state);
-    }
+    let noise = ssr_noise(pixel);
 
     // Sample the BRDF.
     let N_tangent = vec3(0.0, 0.0, 1.0);
     let V_tangent = V * tangent_to_world;
 
-    let brdf_sample = sample_specular_brdf(V_tangent, roughness, F0, urand, N_tangent);
+    let brdf_sample = sample_specular_brdf(V_tangent, roughness, F0, noise.xy, N_tangent);
     let H_tangent = normalize(V_tangent + brdf_sample.wi);
     let pdf = lighting::ggx_vndf_pdf(V_tangent, H_tangent.z, roughness);
-    return SsrRay(tangent_to_world * brdf_sample.wi, brdf_sample.value_over_pdf, pdf, raymarch_jitter);
+    return SsrRay(tangent_to_world * brdf_sample.wi, brdf_sample.value_over_pdf, pdf, noise.z);
 }
 
 /// A `max_distance` of 0 is unlimited.

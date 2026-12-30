@@ -5,7 +5,6 @@ import bevy_pbr::render::{
     mesh_view_bindings::{depth_prepass_texture, view},
     pbr_lighting as lighting,
     pbr_types,
-    utils,
     view_transformations::{
         depth_ndc_to_view_z,
         frag_coord_to_ndc,
@@ -16,7 +15,7 @@ import bevy_pbr::render::{
 import bevy_render::utils::octahedral_decode;
 import package::common::{
     ssr_sample_color,
-    ssr_noise_seed,
+    ssr_noise,
     ssr_ray_roughness,
     ssr_settings,
     ssr_trace_coord,
@@ -55,21 +54,19 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
     let roughness = ssr_ray_roughness(perceptual_roughness);
     let NdotV = max(dot(N, V), 1e-4);
 
-    var rng = ssr_noise_seed(frag_coord.xy);
+    let noise = ssr_noise(frag_coord.xy);
 
-    // 1 in W for a hit.
-    var hits: array<vec4<f32>, 16>;
+    var hits: array<vec3<f32>, 16>;
     var weights: array<f32, 16>;
     var total_weight = 0.0;
-    var count = 0;
+    var hit_count = 0;
 
     let one_ray_per_quadrant = perceptual_roughness <= SSR_REUSE_ALL_ROUGHNESS;
     let candidates = select(16, 4, one_ray_per_quadrant);
     for (var i = 0; i < candidates; i += 1) {
         var offset = vec2(i % 4 - 1, i / 4 - 1);
         if (one_ray_per_quadrant) {
-            let r = u32(utils::rand_f(&rng) * 4.0);
-            offset = 2 * vec2(i & 1, i >> 1u) - 1 + vec2(i32(r & 1u), i32(r >> 1u));
+            offset = 2 * vec2(i & 1, i >> 1u) - 1 + vec2<i32>(round(noise.xy));
         }
         let texel = clamp(base + offset, vec2(0), trace_size - 1);
         let traced = textureLoad(ssr_trace_texture, texel, 0);
@@ -97,31 +94,31 @@ fn ssr_upsample_stochastic(frag_coord: vec4<f32>, pbr_input: pbr_types::PbrInput
                 * lighting::V_SmithGGXCorrelated(roughness, NdotV, NdotL) * NdotL / pdf;
         }
 
-        hits[count] = vec4(hit_world, select(0.0, 1.0, hit));
         // Weighting by distance on screen too would make neighboring pixels often pick the
         // same ray, which temporal antialiasing keeps as blotches.
-        weights[count] = ssr_depth_weight(origin_depth, view_z) * brdf_over_pdf;
-        total_weight += weights[count];
-        count += 1;
+        let weight = ssr_depth_weight(origin_depth, view_z) * brdf_over_pdf;
+        total_weight += weight;
+        if (hit) {
+            hits[hit_count] = hit_world;
+            weights[hit_count] = weight;
+            hit_count += 1;
+        }
     }
 
     if (total_weight <= 0.0) {
         return vec4(0.0);
     }
-    let random = utils::rand_f(&rng) * total_weight;
-    var pick = vec4(0.0);
+    // Misses come last. Mixing them with the hits would turn the blue noise into white noise,
+    // which flickers more after temporal antialiasing.
+    let random = noise.z * total_weight;
     var sum = 0.0;
-    for (var i = 0; i < count; i += 1) {
-        pick = hits[i];
+    for (var i = 0; i < hit_count; i += 1) {
         sum += weights[i];
-        if (random < sum) {
-            break;
+        if (random <= sum) {
+            return vec4(ssr_sample_color(ndc_to_depth_uv(position_world_to_ndc(hits[i]).xy)), 1.0);
         }
     }
-    if (pick.w == 0.0) {
-        return vec4(0.0);
-    }
-    return vec4(ssr_sample_color(ndc_to_depth_uv(position_world_to_ndc(pick.xyz).xy)), 1.0);
+    return vec4(0.0);
 }
 
 /// Interpolating the rays' colors instead of their hit distances would blur the reflection.
